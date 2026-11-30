@@ -84,6 +84,22 @@ namespace plume_spark {
         return absl::InternalError(absl::StrCat("literal '", lit_case_name(lit), "' not implemented"));
     }
 
+    static bool is_ref(const Expression &e) {
+        return std::holds_alternative<Reference>(e.node);
+    }
+
+    static ExprPtr cast_to(ExprPtr e, const types::DataType &target) {
+        if (e->type == target) return e;
+        const bool nullable = e->nullable;
+        return expr(Cast{std::move(e)}, target, nullable);
+    }
+
+    static void coerce_to_reference(ExprPtr &lhs, ExprPtr &rhs) {
+        const bool l = is_ref(*lhs), r = is_ref(*rhs);
+        if (l && !r) rhs = cast_to(std::move(rhs), lhs->type);
+        else if (r && !l) lhs = cast_to(std::move(lhs), rhs->type);
+    }
+
     absl::StatusOr<ExprPtr> AstBuilder::build_expr(const sc::Expression &exp, const Scope &scope) {
         switch (exp.expr_type_case()) {
             case spark::connect::Expression::kLiteral: {
@@ -147,11 +163,22 @@ namespace plume_spark {
                         if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
                             return absl::InvalidArgumentError("type error: comparison on non-numeric types");
                         }
+                    } else if (name == "==") {
+                        op = BinOp::Eq;
+                        rt = dt::boolean();
                     } else {
                         return absl::UnimplementedError(absl::StrCat("binop '", name, "' not implemented"));
                     }
-                    // todo: typecheck
-                    return expr(Binary{op, std::move(lhs), std::move(rhs)}, rt, lhs->nullable);
+
+                    spdlog::warn("todo: binops: naive casts, typecheck instead");
+
+                    coerce_to_reference(lhs, rhs);
+                    if (lhs->type != rhs->type) {
+                        return absl::InvalidArgumentError("type error: operand types differ");
+                    }
+                    const bool nullable = lhs->nullable || rhs->nullable;
+
+                    return expr(Binary{op, std::move(lhs), std::move(rhs)}, rt, nullable);
                 } else {
                     return absl::UnimplementedError("functions of this arity not implemented");
                 }

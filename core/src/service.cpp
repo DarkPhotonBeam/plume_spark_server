@@ -168,7 +168,7 @@ to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, c
         }
 
         auto text = plume::dandelion::ParseAndRenderResponseBody(*resp, cc.plan->output_schema);
-        //spdlog::info("result:\n{}", text.is_ok() ? text.unwrap() : text.error_msg());
+        spdlog::info("result:\n{}", text.is_ok() ? text.unwrap() : text.error_msg());
 
 
         /// CONVERSION STEP END

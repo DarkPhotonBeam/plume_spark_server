@@ -104,8 +104,7 @@ namespace plume_spark::parser {
             case ast::BinOp::Gte:
                 return duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO;
             case ast::BinOp::NullSafeEq:
-                // todo: find out if this has some quirks
-                return duckdb::ExpressionType::COMPARE_EQUAL;
+                return duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM;
             case ast::BinOp::Add:
                 return absl::UnimplementedError("binop Add not implemented");
             case ast::BinOp::Sub:
@@ -139,8 +138,25 @@ namespace plume_spark::parser {
                     *rhs,
                 };
 
+                auto op = translate_binop(b.op);
+                if (!op.ok()) return op.status();
 
-                return absl::UnimplementedError("expr binary not implemented");
+                switch (b.op) {
+                    case ast::BinOp::And:
+                    case ast::BinOp::Or:
+                        return pe::ExprNode::Conjunction(*op, std::move(children));
+                    case ast::BinOp::Eq:
+                    case ast::BinOp::Lt:
+                    case ast::BinOp::Lte:
+                    case ast::BinOp::Gt:
+                    case ast::BinOp::Gte:
+                    case ast::BinOp::NullSafeEq:
+                        return pe::ExprNode::Comparison(*op, std::move(children[0]), std::move(children[1]));
+                    default:
+                        return absl::UnimplementedError("binary operator not implemented");
+                }
+
+                return absl::UnimplementedError("binary operator not implemented");
             },
             [](const ast::Unary &) -> absl::StatusOr<pe::ExprNode> {
                 return absl::UnimplementedError("expr unary not implemented");

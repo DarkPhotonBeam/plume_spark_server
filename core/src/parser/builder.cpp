@@ -3,7 +3,9 @@
 #include "plume/execution/operators/projection.hpp"
 #include "plume/expression/expression.hpp"
 #include "plume/catalog/parquet.hpp"
+#include "plume/execution/operators/filter.hpp"
 #include "plume/parser/converter.hpp"
+#include "plume_spark/parser/translations.hpp"
 #include "plume_spark/util/casts.hpp"
 
 namespace plume_spark::parser {
@@ -81,22 +83,43 @@ namespace plume_spark::parser {
         auto prev = build(*p.input);
         if (!prev.ok()) return prev.status();
 
+        std::map<ast::ColumnId, uint32_t> new_pos;
+
         auto t = std::make_shared<pexe::ProjectionTemplate>();
         t->projections.reserve(p.columns.size());
         for (auto &ne : p.columns) {
-
+            auto e = translate_expr(*ne.expr, prev->pos);
+            if (!e.ok()) return e.status();
+            new_pos[ne.id] = t->projections.size();
+            t->projections.push_back(std::move(*e));
         }
 
-        return absl::UnimplementedError("Project not implemented");
+        plume::Schema out = plume::exec::ProjectionSchema(t->projections, prev->node->output_schema);
+
+        auto cur = builder_.After(std::move(prev->node), std::move(t), std::move(out));
+
+        return Built {
+            .node = cur,
+            .pos = std::move(new_pos),
+        };
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_filter(const ast::Filter &f) {
         auto prev = build(*f.input);
         if (!prev.ok()) return prev.status();
 
+        auto cond = translate_expr(*f.condition, prev->pos);
+        if (!cond.ok()) return cond.status();
 
+        plume::Schema out = prev->node->output_schema;
 
-        return absl::UnimplementedError("Filter not implemented");
+        auto ft = std::make_shared<plume::exec::FilterTemplate>(*std::move(cond));
+        auto cur = builder_.After(std::move(prev->node), std::move(ft), std::move(out));
+
+        return Built {
+            .node = cur,
+            .pos = std::move(prev->pos),
+        };
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build(const ast::Relation &rel) {
