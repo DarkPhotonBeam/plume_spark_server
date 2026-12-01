@@ -22,6 +22,20 @@ namespace plume_spark::ast {
             },
             [](const Filter &filt) {
                 return output_of(*filt.input);
+            },
+            [](const Limit &l) {
+                return output_of(*l.input);
+            },
+            [](const Sort &s) {
+                return output_of(*s.input);
+            },
+            [](const Aggregate &a) {
+                // todo: add aggregate function outputs
+                return output_of(*a.input);
+            },
+            [](const Join &j) {
+                // todo: add joined outputs
+                return output_of(*j.left);
             }
         };
 

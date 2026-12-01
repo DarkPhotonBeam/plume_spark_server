@@ -4,6 +4,7 @@
 #include "plume/expression/expression.hpp"
 #include "plume/catalog/parquet.hpp"
 #include "plume/execution/operators/filter.hpp"
+#include "plume/execution/operators/limit.hpp"
 #include "plume/parser/converter.hpp"
 #include "plume_spark/parser/translations.hpp"
 #include "plume_spark/util/casts.hpp"
@@ -123,7 +124,23 @@ namespace plume_spark::parser {
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_limit(const ast::Limit &l) {
-        return absl::UnimplementedError("build_limit not implemented");
+        auto prev = build(*l.input);
+        if (!prev.ok()) return prev.status();
+
+        auto lt = std::make_shared<plume::exec::LimitTemplate>(l.limit);
+        lt->limit = l.limit;
+        lt->has_limit = true;
+
+        // todo: offset
+
+        auto out = prev->node->output_schema;
+
+        auto cur = builder_.Shuffle(std::move(prev->node), std::move(lt), std::move(out), {}, 1);
+
+        return Built {
+            .node = cur,
+            .pos = std::move(prev->pos),
+        };
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_sort(const ast::Sort &s) {
