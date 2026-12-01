@@ -21,13 +21,13 @@ namespace plume_spark::catalog {
     namespace {
         absl::StatusOr<std::shared_ptr<pc::RemoteParquetDataSource> >
     resolve_with_plume(std::string name, std::vector<std::string> urls, size_t threads = 8) {
-            pc::RemoteResolver resolver(pc::AutoFetcher(), threads); // 1
+            pc::RemoteResolver resolver(pc::AutoFetcher(), threads);
             auto src = std::static_pointer_cast<pc::RemoteParquetDataSource>(
-                pc::CreateRemoteParquetSource(std::move(name), std::move(urls))); // 2
+                pc::CreateRemoteParquetSource(std::move(name), std::move(urls)));
 
-            if (auto r = src->Resolve(resolver); r.is_error()) // 3: queue jobs
+            if (auto r = src->Resolve(resolver); r.is_error())
                 return absl::InvalidArgumentError(r.error_msg());
-            if (auto r = resolver.Execute(); r.is_error()) // 4: run them
+            if (auto r = resolver.Execute(); r.is_error())
                 return absl::InvalidArgumentError(r.error_msg());
             return src;
         }
@@ -36,7 +36,16 @@ namespace plume_spark::catalog {
             if (bytes.size() < 8) return absl::InvalidArgumentError("footer too short");
             std::shared_ptr<parquet::FileMetaData> md;
             try {
-                md = parquet::FileMetaData::Make(bytes.data(), static_cast<int64_t>(bytes.size() - 8)); // 5
+                md = parquet::FileMetaData::Make(bytes.data(), static_cast<int64_t>(bytes.size() - 8));
+                for (int g = 0; g < md->num_row_groups(); ++g) {
+                    auto rg = md->RowGroup(g);
+                    for (int c = 0; c < rg->num_columns(); ++c) {
+                        auto codec = rg->ColumnChunk(c)->compression();
+                        if (codec != parquet::Compression::UNCOMPRESSED && codec != parquet::Compression::SNAPPY)
+                            return absl::UnimplementedError(absl::StrCat(
+                                "parquet codec ", arrow::util::Codec::GetCodecAsString(codec), " is not supported by plume"));
+                    }
+                }
             } catch (const parquet::ParquetException &e) {
                 // the low-level parquet:: API throws
                 return absl::InvalidArgumentError(e.what());
@@ -80,7 +89,7 @@ namespace plume_spark::catalog {
         auto schema = arrow_schema_from_footer((*src)->footer_bytes.at(0));
         if (!schema.ok()) return schema.status();
 
-        return ResolvedParquet{*std::move(src), *std::move(schema)}; // 8: keep source
+        return ResolvedParquet{*std::move(src), *std::move(schema)};
     }
 
     absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::parquet(std::string name, std::vector<std::string> urls) {

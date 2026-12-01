@@ -99,7 +99,7 @@ to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, c
 
         const std::string op_id = req->has_operation_id() ? req->operation_id() : util::generate_uuid_v4();
 
-        spdlog::debug("ExecutePlanRequest:\n{}", util::format_plan(req->plan()));
+        spdlog::debug("ExecutePlanRequest:\n{}\n{}", util::msg_to_text(*req), util::format_plan(req->plan()));
 
         if (!req->has_plan() || !req->plan().has_root()) {
             return grpc::Status::OK;
@@ -168,7 +168,7 @@ to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, c
         }
 
         auto text = plume::dandelion::ParseAndRenderResponseBody(*resp, cc.plan->output_schema);
-        spdlog::info("result:\n{}", text.is_ok() ? text.unwrap() : text.error_msg());
+        //spdlog::info("result:\n{}", text.is_ok() ? text.unwrap() : text.error_msg());
 
 
         /// CONVERSION STEP END
