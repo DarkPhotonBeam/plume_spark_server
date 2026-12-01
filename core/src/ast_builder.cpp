@@ -346,8 +346,16 @@ namespace plume_spark {
                 break;
             case spark::connect::Relation::kSort:
                 break;
-            case spark::connect::Relation::kLimit:
-                break;
+            case spark::connect::Relation::kLimit: {
+                auto input = build_rel(rel.limit().input());
+                if (!input.ok()) return input.status();
+                auto lim = rel.limit().limit();
+                if (lim < 0) {
+                    return absl::InvalidArgumentError("Limit must be positive");
+                }
+                uint64_t limit = lim;
+                return std::make_unique<Relation>(Limit{.input = *std::move(input), .limit = limit});
+            }
             case spark::connect::Relation::kAggregate:
                 break;
             case spark::connect::Relation::kShowString:
