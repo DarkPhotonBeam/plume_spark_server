@@ -182,7 +182,7 @@ namespace plume_spark {
                 } else {
                     return absl::UnimplementedError("functions of this arity not implemented");
                 }
-                break;
+                return absl::UnimplementedError(absl::StrCat("unresolved_function '", exp.unresolved_function().function_name(), "' not implemented"));
             }
             case spark::connect::Expression::kExpressionString:
                 break;
