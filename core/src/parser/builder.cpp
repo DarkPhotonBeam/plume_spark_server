@@ -5,6 +5,7 @@
 #include "plume/catalog/parquet.hpp"
 #include "plume/execution/operators/filter.hpp"
 #include "plume/execution/operators/limit.hpp"
+#include "plume/execution/operators/sort.hpp"
 #include "plume/parser/converter.hpp"
 #include "plume_spark/parser/translations.hpp"
 #include "plume_spark/util/casts.hpp"
@@ -144,7 +145,30 @@ namespace plume_spark::parser {
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_sort(const ast::Sort &s) {
-        return absl::UnimplementedError("build_sort not implemented");
+        auto prev = build(*s.input);
+        if (!prev.ok()) return prev.status();
+
+        std::vector<plume::exec::SortKey> sort_keys;
+        sort_keys.reserve(s.keys.size());
+        for (auto &sk : s.keys) {
+            auto e = translate_expr(*sk.expr, prev->pos);
+            if (!e.ok()) return e.status();
+            plume::exec::SortKey key;
+            key.expr = *std::move(e);
+            key.order = (sk.dir == ast::SortDir::Asc) ? pexe::SortOrder::ASCENDING : pexe::SortOrder::DESCENDING;
+            key.null_order = (sk.nulls == ast::NullOrder::First) ? pexe::NullOrder::NULLS_FIRST : pexe::NullOrder::NULLS_LAST;
+            sort_keys.push_back(std::move(key));
+        }
+        auto t = std::make_shared<pexe::SortTemplate>(std::move(sort_keys));
+
+        plume::Schema out = prev->node->output_schema;
+
+        auto cur = builder_.Shuffle(std::move(prev->node), std::move(t), std::move(out), {}, 1);
+
+        return Built {
+            .node = cur,
+            .pos = std::move(prev->pos),
+        };
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &a) {

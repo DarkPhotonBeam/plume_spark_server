@@ -344,8 +344,55 @@ namespace plume_spark {
                 break;
             case spark::connect::Relation::kSetOp:
                 break;
-            case spark::connect::Relation::kSort:
-                break;
+            case spark::connect::Relation::kSort: {
+                auto input = build_rel(rel.sort().input());
+                if (!input.ok()) return input.status();
+
+                auto input_cols = output_of(**input);
+
+                std::vector<SortKey> sort_keys;
+                for (const auto &s : rel.sort().order()) {
+                    auto expr = build_expr(s.child(), Scope{input_cols});
+                    if (!expr.ok()) return expr.status();
+
+                    auto get_dir = [](const sc::Expression_SortOrder_SortDirection d) -> absl::StatusOr<SortDir> {
+                        switch (d) {
+                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_ASCENDING:
+                                return SortDir::Asc;
+                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_DESCENDING:
+                                return SortDir::Desc;
+                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_UNSPECIFIED:
+                            case spark::connect::Expression_SortOrder_SortDirection_Expression_SortOrder_SortDirection_INT_MIN_SENTINEL_DO_NOT_USE_:
+                            case spark::connect::Expression_SortOrder_SortDirection_Expression_SortOrder_SortDirection_INT_MAX_SENTINEL_DO_NOT_USE_:
+                            default:
+                                return absl::InvalidArgumentError("unexpected sort direction");
+                        }
+                    };
+
+                    auto get_null_order = [](const sc::Expression_SortOrder_NullOrdering n) -> absl::StatusOr<NullOrder> {
+                        switch (n) {
+                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_FIRST:
+                                return NullOrder::First;
+                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_LAST:
+                                return NullOrder::Last;
+                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_UNSPECIFIED:
+                            case spark::connect::Expression_SortOrder_NullOrdering_Expression_SortOrder_NullOrdering_INT_MIN_SENTINEL_DO_NOT_USE_:
+                            case spark::connect::Expression_SortOrder_NullOrdering_Expression_SortOrder_NullOrdering_INT_MAX_SENTINEL_DO_NOT_USE_:
+                            default:
+                                return absl::InvalidArgumentError("unexpected null ordering");
+                        }
+                    };
+
+                    auto dir = get_dir(s.direction());
+                    if (!dir.ok()) return dir.status();
+
+                    auto null_order = get_null_order(s.null_ordering());
+                    if (!null_order.ok()) return null_order.status();
+
+                    sort_keys.emplace_back(*std::move(expr), *dir, *null_order);
+                }
+                return std::make_unique<Relation>(Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
+            }
             case spark::connect::Relation::kLimit: {
                 auto input = build_rel(rel.limit().input());
                 if (!input.ok()) return input.status();
