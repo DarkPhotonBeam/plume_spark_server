@@ -122,12 +122,32 @@ namespace plume_spark::parser {
         };
     }
 
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_limit(const ast::Limit &l) {
+        return absl::UnimplementedError("build_limit not implemented");
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_sort(const ast::Sort &s) {
+        return absl::UnimplementedError("build_sort not implemented");
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &a) {
+        return absl::UnimplementedError("build_aggregate not implemented");
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_join(const ast::Join &j) {
+        return absl::UnimplementedError("build_join not implemented");
+    }
+
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build(const ast::Relation &rel) {
         using R = absl::StatusOr<Built>;
         auto visitor = util::overloaded{
             [this](const ast::Read &r) -> R { return build_read(r); },
             [this](const ast::Project &p) -> R { return build_project(p); },
             [this](const ast::Filter &f) -> R { return build_filter(f); },
+            [this](const ast::Limit &l) -> R { return build_limit(l); },
+            [this](const ast::Sort &s) -> R { return build_sort(s); },
+            [this](const ast::Aggregate &a) -> R { return build_aggregate(a); },
+            [this](const ast::Join &j) -> R { return build_join(j); }
         };
         return std::visit(visitor, rel.node);
     }
