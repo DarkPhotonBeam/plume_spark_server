@@ -1,36 +1,53 @@
 #!/usr/bin/env bash
 
 # Run query scripts on the spark and plume backends and compare the results.
-# Usage: ./runner.sh [-s src.parquet] script.py [script.py ...]
+# Usage: ./runner.sh script.py [script.py ...]
 #   e.g. ./runner.sh queries/*.py   (bare names like limit_001 also work; see run.sh)
+#
+# Times shown are query execution only (df.toPandas() in common.emit), not process
+# startup. Each query runs once in a fresh client, so small timings are noisy.
 set -u
 cd "$(dirname "$0")"
 
-src="small.parquet"
-if [[ "${1:-}" == "-s" ]]; then src="$2"; shift 2; fi
-[[ $# -gt 0 ]] || { printf 'Usage: %s [-s src] <script.py>...\n' "$0"; exit 2; }
+[[ $# -gt 0 ]] || { printf 'Usage: %s <script.py>...\n' "$0"; exit 2; }
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# fmt_time <file>: the time in <file> as "0.123s", or "-" if missing
+fmt_time() { [[ -s "$1" ]] && awk '{ printf "%.3fs", $1 }' "$1" || printf -- '-'; }
+
 pass=0
 failed=()
+spark_total=0
+plume_total=0
 for script in "$@"; do
     name="$(basename "$script" .py)"
     ok=1
+    reason=""
     for target in spark plume; do
         out="$tmp/$name.$target"
-        if ! PLUME_DUMP="$out.pkl" ./run.sh "$script" "$src" "$target" >"$out.log" 2>&1; then
-            printf 'FAIL %s: %s run failed:\n' "$name" "$target"; tail -n 15 "$out.log"; ok=0
+        if ! PLUME_DUMP="$out.pkl" PLUME_TIMING="$out.time" ./run.sh "$script" "$target" >"$out.log" 2>&1; then
+            printf '%s: %s run failed:\n' "$name" "$target"; tail -n 15 "$out.log"; ok=0; reason="$target run failed"
         elif [[ ! -f "$out.pkl" ]]; then
-            printf 'FAIL %s: no result saved (does the script call emit()?)\n' "$name"; ok=0
+            printf '%s: no %s result saved (does the script call emit()?)\n' "$name" "$target"; ok=0; reason="no result"
         fi
     done
     if (( ok )) && ! uv run compare.py "$tmp/$name.spark.pkl" "$tmp/$name.plume.pkl" >"$tmp/$name.diff" 2>&1; then
-        printf 'FAIL %s: results differ:\n' "$name"; cat "$tmp/$name.diff"; ok=0
+        printf '%s: results differ:\n' "$name"; cat "$tmp/$name.diff"; ok=0; reason="results differ"
     fi
-    if (( ok )); then printf 'PASS %s\n' "$name"; pass=$((pass + 1)); else failed+=("$name"); fi
+
+    st="$tmp/$name.spark.time" pt="$tmp/$name.plume.time"
+    # Only sum queries timed on both backends, so the totals compare like with like.
+    if [[ -s "$st" && -s "$pt" ]]; then
+        spark_total="$(awk -v t="$spark_total" '{ print t + $1 }' "$st")"
+        plume_total="$(awk -v t="$plume_total" '{ print t + $1 }' "$pt")"
+    fi
+    if (( ok )); then status=PASS; pass=$((pass + 1)); else status=FAIL; failed+=("$name"); fi
+    printf '%s %-16s spark %8s   plume %8s%s\n' "$status" "$name" "$(fmt_time "$st")" "$(fmt_time "$pt")" \
+        "${reason:+   ($reason)}"
 done
 
-printf '\n%d passed, %d failed\n' "$pass" "${#failed[@]}"
+printf '\n%d passed, %d failed  |  total query time: spark %.3fs, plume %.3fs\n' \
+    "$pass" "${#failed[@]}" "$spark_total" "$plume_total"
 (( ${#failed[@]} == 0 )) || { printf 'failed: %s\n' "${failed[*]}"; exit 1; }

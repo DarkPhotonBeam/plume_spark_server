@@ -7,8 +7,10 @@ plume_src_prefix="${PLUME_SRC_PREFIX:-http://localhost:8000/}"
 spark_src_prefix="${SPARK_SRC_PREFIX:-/home/dan/dev/empty/examples/parquet-test-data/data/}"
 
 [[ "$#" -gt 0 ]] || {
-	printf 'Usage: %s <script> [src] [target:(spark|plume)]\n' "$0"
+	printf 'Usage: %s <script> [target:(spark|plume)]\n' "$0"
 	printf '  <script> is a path, or a name in queries/ (e.g. limit_001 or limit_001.py)\n'
+	printf '  Queries name their data via common.data("file.parquet"); the prefix comes from\n'
+	printf '  SPARK_SRC_PREFIX / PLUME_SRC_PREFIX depending on the target.\n'
 	exit 1
 }
 
@@ -25,13 +27,13 @@ if [[ ! -f "$script" ]]; then
 	fi
 fi
 
-target="${3:-plume}"
-src="${2:-small.parquet}"
+target="${2:-plume}"
 
 if [[ "$target" == "spark" ]]; then
-	printf 'Running %s with spark backend and src %s\n' "$script" "$spark_src_prefix$src"
-	PLUME_REMOTE="$spark_host" uv run --project "$here" "$script" "$spark_src_prefix$src"
+	remote="$spark_host" prefix="$spark_src_prefix"
 else
-	printf 'Running %s with plume backend and src %s\n' "$script" "$plume_src_prefix$src"
-	PLUME_REMOTE="$plume_host" uv run --project "$here" "$script" "$plume_src_prefix$src"
+	remote="$plume_host" prefix="$plume_src_prefix"
 fi
+
+printf 'Running %s with %s backend and data prefix %s\n' "$script" "$target" "$prefix"
+PLUME_REMOTE="$remote" PLUME_DATA_PREFIX="$prefix" uv run --project "$here" "$script"
