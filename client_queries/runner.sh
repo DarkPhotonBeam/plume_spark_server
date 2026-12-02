@@ -2,6 +2,7 @@
 
 # Run query scripts on the spark and plume backends and compare the results.
 # Usage: ./runner.sh [-s src.parquet] script.py [script.py ...]
+#   e.g. ./runner.sh queries/*.py   (bare names like limit_001 also work; see run.sh)
 set -u
 cd "$(dirname "$0")"
 
