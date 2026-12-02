@@ -38,6 +38,7 @@ namespace plume_spark::ast {
 
     struct AggCall {
         ColumnId id;
+        std::string name;
         AggFunc func;
         std::vector<ExprPtr> args;
         bool distinct;

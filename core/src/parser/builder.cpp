@@ -172,11 +172,235 @@ namespace plume_spark::parser {
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &a) {
-        return absl::UnimplementedError("build_aggregate not implemented");
+        auto prev = build(*a.input);
+        if (!prev.ok()) return prev.status();
+
+        std::vector<pe::ExprNode> groups;
+        groups.reserve(a.keys.size());
+        for (auto &g : a.keys) {
+            auto key = translate_expr(*g.expr, prev->pos);
+            if (!key.ok()) return key.status();
+            groups.push_back(*std::move(key));
+        }
+
+        std::vector<pexe::AggregateSpec> aggs;
+        aggs.reserve(a.aggs.size());
+        for (auto &e : a.aggs) {
+            auto spec = translate_aggregate(e, prev->pos);
+            if (!spec.ok()) return spec.status();
+            aggs.push_back(*std::move(spec));
+        }
+
+        const uint32_t num_groups = static_cast<uint32_t>(groups.size());
+        bool two_phase = cfg_.early_aggregation;
+        bool has_distinct = false;
+        for (const auto &spec : aggs) {
+            if (spec.distinct) {
+                has_distinct = true;
+                break;
+            }
+        }
+        if (two_phase) {
+            for (const auto &agg : aggs) {
+                const std::string &f = agg.func_name;
+                if (agg.distinct || (f != "sum" && f != "count" && f != "count_star" && f != "min" && f != "max" && f != "avg")) {
+                    two_phase = false;
+                    break;
+                }
+            }
+        }
+
+        std::map<ast::ColumnId, uint32_t> out_pos;
+        for (uint32_t i = 0; i < a.keys.size(); ++i) out_pos[a.keys[i].id] = i;
+        for (uint32_t j = 0; j < a.aggs.size(); ++j) out_pos[a.aggs[j].id] = num_groups + j;
+
+        auto single_phase = [&]() {
+            // AVG on a DECIMAL requires a AverageDecimalBindData to descale its result. Since we always
+            // use a null bind_data we sidestep this issue by casting to a DOUBLE.
+            std::vector<pexe::AggregateSpec> specs = aggs;
+            for (auto &spec : specs) {
+                if (spec.func_name == "avg" && spec.arguments.size() == 1 &&
+                    spec.arguments[0].return_type.id == plume::TypeId::DECIMAL) {
+                    spec.arguments[0] =
+                        pe::ExprNode::Cast(std::move(spec.arguments[0]), plume::ColumnType{plume::TypeId::DOUBLE}, /*try_cast=*/false);
+                    }
+            }
+            return std::make_shared<pexe::AggregateTemplate>(std::move(specs), groups);
+        };
+
+        if (!two_phase) {
+            std::vector<uint32_t> split_keys;
+            uint32_t partitions = 1;
+            bool bare_columns = num_groups > 0;
+            for (const auto &g : groups) {
+                if (g.kind != pe::ExprKind::REFERENCE) {
+                    bare_columns = false;
+                    break;
+                }
+            }
+            if (bare_columns) {
+                split_keys.reserve(num_groups);
+                for (const auto &g : groups) {
+                    split_keys.push_back(g.ref_index);
+                }
+                partitions = cfg_.max_splits;
+            }
+            auto t = single_phase();
+            plume::Schema out = pexe::AggregateSchema(*t, prev->node->output_schema);
+            auto cur = builder_.Shuffle(std::move(prev->node), std::move(t), std::move(out), std::move(split_keys), partitions);
+            auto casted = cast_agg_outputs(std::move(cur), a);
+            if (!casted.ok()) return casted.status();
+            return Built{
+                .node = *std::move(casted),
+                .pos = std::move(out_pos)
+            };
+        }
+
+        // two-phase aggregation
+        auto early_agg = std::make_shared<plume::parser::PlanBuilder::EarlyAggregate>();
+        early_agg->single_phase = single_phase();
+        pexe::AggregateTemplate desired_templ(aggs, groups);
+        plume::Schema desired = pexe::AggregateSchema(desired_templ, prev->node->output_schema);
+
+        std::vector<plume::ColumnType> key_types;
+        key_types.reserve(num_groups);
+        for (const auto &g : groups) {
+            key_types.push_back(g.return_type);
+        }
+
+        std::vector<pexe::AggregateSpec> partials;
+        std::vector<pexe::AggregateSpec> combines;
+        std::vector<pe::ExprNode> finals;
+        uint32_t pcol = num_groups; // next partial output column
+        uint32_t ccol = num_groups; // next combine output column
+        bool need_projection = false;
+
+        const plume::ColumnType kHugeint{plume::TypeId::HUGEINT}; // sum over an integral partial
+        const plume::ColumnType kInt64{plume::TypeId::INT64};     // count's result
+        const plume::ColumnType kDouble{plume::TypeId::DOUBLE};
+
+        auto partial_ref = [&](uint32_t idx, plume::ColumnType type) { return pe::ExprNode::Reference(idx, type); };
+
+        for (auto &agg : aggs) {
+            const std::string &f = agg.func_name;
+            if (f == "sum" || f == "min" || f == "max") {
+                // sum/min/max are self-combining and the combine preserves the type:
+                // sum(decimal(38,s))->decimal(38,s), sum(hugeint)->hugeint, etc.
+                partials.push_back({f, agg.return_type, agg.arguments});
+                uint32_t pi = pcol++;
+                combines.push_back({f, agg.return_type, {partial_ref(pi, agg.return_type)}});
+                uint32_t ci = ccol++;
+                finals.push_back(partial_ref(ci, agg.return_type));
+            } else if (f == "count" || f == "count_star") {
+                // count partial -> sum of counts; the sum widens (BIGINT->HUGEINT), so
+                // cast back to the original count type in the post-projection.
+                partials.push_back({f, agg.return_type, agg.arguments});
+                uint32_t pi = pcol++;
+                combines.push_back({"sum", kHugeint, {partial_ref(pi, agg.return_type)}});
+                uint32_t ci = ccol++;
+                finals.push_back(pe::ExprNode::Cast(partial_ref(ci, kHugeint), agg.return_type, /*try_cast=*/false));
+                need_projection = true;
+            } else {
+                // avg = sum / count. avg is floating, so sum the argument as DOUBLE
+                // (also sidesteps DuckDB's unbound decimal-sum return type).
+                pe::ExprNode arg_as_double = pe::ExprNode::Cast(agg.arguments.at(0), kDouble, /*try_cast=*/false);
+                partials.push_back({"sum", kDouble, {std::move(arg_as_double)}});
+                uint32_t pi_sum = pcol++;
+                partials.push_back({"count", kInt64, agg.arguments});
+                uint32_t pi_cnt = pcol++;
+
+                combines.push_back({"sum", kDouble, {partial_ref(pi_sum, kDouble)}});
+                uint32_t ci_sum = ccol++;
+                combines.push_back({"sum", kHugeint, {partial_ref(pi_cnt, kInt64)}});
+                uint32_t ci_cnt = ccol++;
+
+                pe::ExprNode den = pe::ExprNode::Cast(partial_ref(ci_cnt, kHugeint), kDouble, false);
+                pe::ExprNode quotient =
+                    pe::ExprNode::Function("/", kDouble, {partial_ref(ci_sum, kDouble), std::move(den)});
+                finals.push_back(agg.return_type.id == plume::TypeId::DOUBLE ? std::move(quotient)
+                                 : pe::ExprNode::Cast(std::move(quotient), agg.return_type, false));
+                need_projection = true;
+            }
+        }
+
+        // early aggregation node
+        auto partial = std::make_shared<pexe::AggregateTemplate>(std::move(partials), std::move(groups));
+        plume::Schema partial_out = pexe::AggregateSchema(*partial, prev->node->output_schema);
+        plume::parser::PlanBuilder::SharedOpNode produced = builder_.After(std::move(prev->node), std::move(partial), partial_out);
+        early_agg->partial = produced;
+
+        // final aggregation node
+        std::vector<uint32_t> split_keys;
+        uint32_t partitions = 1;
+        if (num_groups > 0) {
+            split_keys.reserve(num_groups);
+            for (uint32_t i = 0; i < num_groups; i++) {
+                split_keys.push_back(i);
+            }
+            partitions = cfg_.max_splits;
+        }
+        std::vector<pe::ExprNode> final_group_keys;
+        final_group_keys.reserve(num_groups);
+        for (uint32_t i = 0; i < num_groups; i++) {
+            final_group_keys.push_back(pe::ExprNode::Reference(i, key_types[i]));
+        }
+        auto final_agg = std::make_shared<pexe::AggregateTemplate>(std::move(combines), std::move(final_group_keys));
+        plume::Schema final_out = pexe::AggregateSchema(*final_agg, partial_out);
+        plume::parser::PlanBuilder::SharedOpNode cur = builder_.Shuffle(
+            std::move(produced), std::move(final_agg), final_out, std::move(split_keys), partitions);
+
+        if (need_projection) {
+            auto proj = std::make_shared<pexe::ProjectionTemplate>();
+            for (uint32_t i = 0; i < num_groups; i++) {
+                proj->projections.push_back(pe::ExprNode::Reference(i, key_types[i]));
+            }
+            for (auto &fe : finals) {
+                proj->projections.push_back(std::move(fe));
+            }
+            cur = builder_.After(std::move(cur), std::move(proj), desired);
+        }
+        if (num_groups > 0) {
+            cur->early_agg = std::move(early_agg);
+        }
+        auto casted = cast_agg_outputs(std::move(cur), a);
+        if (!casted.ok()) return casted.status();
+        return Built{
+            .node = *std::move(casted),
+            .pos = std::move(out_pos)
+        };
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_join(const ast::Join &j) {
         return absl::UnimplementedError("build_join not implemented");
+    }
+
+    absl::StatusOr<plume::parser::PlanBuilder::SharedOpNode> PlumeBuilder::cast_agg_outputs(
+        plume::parser::PlanBuilder::SharedOpNode node, const ast::Aggregate &a) {
+        const plume::Schema &in = node->output_schema;
+        const size_t num_groups = a.keys.size();
+        if (in.columns.size() != num_groups + a.aggs.size()) {
+            return absl::InternalError("aggregate output layout mismatch");
+        }
+
+        auto proj = std::make_shared<pexe::ProjectionTemplate>();
+        plume::Schema out = in;                       // keep the column names, fix types below
+        bool needed = false;
+        for (uint32_t i = 0; i < in.columns.size(); ++i) {
+            const plume::ColumnType have = in.columns[i].type;
+            pe::ExprNode e = pe::ExprNode::Reference(i, have);
+            if (i >= num_groups) {
+                auto want = translate_col_type(a.aggs[i - num_groups].type);
+                if (!want.ok()) return want.status();
+                if (*want != have) {
+                    e = pe::ExprNode::Cast(std::move(e), *want, /*try_cast=*/false);  // overflow -> error (like ANSI Spark)
+                    out.columns[i].type = *want;
+                    needed = true;
+                }
+            }
+            proj->projections.push_back(std::move(e));
+        }
+        if (!needed) return node;
+        return builder_.After(std::move(node), std::move(proj), std::move(out));
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build(const ast::Relation &rel) {
@@ -199,6 +423,19 @@ namespace plume_spark::parser {
         if (!built.ok()) return built.status();
 
         const auto root_node = built->node;
+
+        plume::parser::PlanBuilder::CollapseEarlyAggregates(root_node);
+
+        // fix client facing names
+        const auto cols = ast::output_of(ast_);
+        auto &schema_cols = root_node->output_schema.columns;
+        if (cols.size() != schema_cols.size()) {
+            return absl::InternalError(absl::StrCat("root has ", schema_cols.size(), " columns, AST says ", cols.size()));
+        }
+
+        for (size_t i = 0; i < cols.size(); ++i) {
+            schema_cols[i].name = cols[i].name;
+        }
 
         return builder_.Export(root_node);
     }

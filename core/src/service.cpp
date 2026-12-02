@@ -44,35 +44,74 @@ namespace plume_spark {
         return plume::dandelion::BinaryData(resp.text.begin(), resp.text.end());   // resp.text holds raw bytes
     }
 
+    arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+    retype_batch(const std::shared_ptr<arrow::RecordBatch> &rb, const std::shared_ptr<arrow::Schema> &target) {
+        std::vector<std::shared_ptr<arrow::Array>> cols;
+        cols.reserve(rb->num_columns());
+        for (int i = 0; i < rb->num_columns(); ++i) {
+            std::shared_ptr<arrow::Array> col = rb->column(i);
+            const auto &want = target->field(i)->type();
+            if (!col->type()->Equals(*want)) {
+                ARROW_ASSIGN_OR_RAISE(col, col->View(want)); // int64 -> timestamp[us]
+            }
+            cols.push_back(std::move(col));
+        }
+        return arrow::RecordBatch::Make(target, rb->num_rows(), std::move(cols));
+    }
+
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
-to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, const plume::Schema &out_schema) {
+    to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, const plume::Schema &out_schema, const std::vector<ast::OutputColumn> &spark_cols, const std::string &session_tz) {
         // Arrow schema from the plan, so an empty result still has one.
-        duckdb::vector<duckdb::LogicalType> types;
+         duckdb::vector<duckdb::LogicalType> types;
         duckdb::vector<std::string> names;
         for (const auto &c : out_schema.columns) {
             types.push_back(plume::ToLogicalType(c.type));
             names.push_back(c.name);
         }
-        duckdb::ClientProperties props = con.context->GetClientProperties();   // defaults: UTC, 32-bit offsets (utf8, not large_utf8), no string views
+        duckdb::ClientProperties props = con.context->GetClientProperties();
         ArrowSchema c_schema;
         duckdb::ArrowConverter::ToArrowSchema(&c_schema, types, names, props);
-        ARROW_ASSIGN_OR_RAISE(auto schema, arrow::ImportSchema(&c_schema));
+        ARROW_ASSIGN_OR_RAISE(auto plume_schema, arrow::ImportSchema(&c_schema));   // timestamps are int64 here
+
+        // (1) Spark-facing schema: Spark's types and nullability on top of plume's physical layout.
+        if (static_cast<size_t>(plume_schema->num_fields()) != spark_cols.size())
+            return arrow::Status::Invalid("plan output and AST output have different column counts");
+        arrow::FieldVector fields;
+        for (int i = 0; i < plume_schema->num_fields(); ++i) {
+            auto f = plume_schema->field(i);
+            const auto id = spark_cols[i].type.id();
+            if (id == types::TypeId::Timestamp || id == types::TypeId::TimestampNtz) {
+                if (f->type()->id() != arrow::Type::INT64)   // only relabel when the layout is identical
+                    return arrow::Status::Invalid("timestamp column '", f->name(), "' is not int64 in the plan");
+                f = f->WithType(id == types::TypeId::Timestamp
+                                    ? arrow::timestamp(arrow::TimeUnit::MICRO, session_tz)   // like Spark's ArrowUtils
+                                    : arrow::timestamp(arrow::TimeUnit::MICRO));             // NTZ: no time zone
+            }
+            fields.push_back(f->WithNullable(spark_cols[i].nullable));
+        }
+        auto schema = arrow::schema(std::move(fields));
 
         std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
         if (sets.empty()) return batches;
         for (auto &item : sets[0]) {
             plume::Schema block_schema;
-            // Chunks borrow item.data; VARCHAR offsets are swizzled into pointers in place.
             auto chunks = plume::memory::ImportBlockChunks(item.data.data(), item.data.size(), block_schema);
             if (chunks.is_error()) return arrow::Status::Invalid(chunks.error_msg());
             for (auto &chunk : std::move(chunks).unwrap()) {
                 if (chunk->GetTypes() != types)
                     return arrow::Status::Invalid("result block types differ from the plan's output schema");
                 ArrowArray c_array;
-                duckdb::ArrowConverter::ToArrowArray(*chunk, &c_array, props, {});   // copies into Arrow-owned buffers
+                duckdb::ArrowConverter::ToArrowArray(*chunk, &c_array, props, {});
+                // (2) import with the Spark schema: int64 buffers are read as timestamp[us], no copy
                 ARROW_ASSIGN_OR_RAISE(auto rb, arrow::ImportRecordBatch(&c_array, schema));
                 batches.push_back(std::move(rb));
             }
+        }
+
+        if (batches.empty()) {
+            auto eb = arrow::RecordBatch::MakeEmpty(schema);
+            if (!eb.ok()) return eb.status();
+            batches.push_back(*std::move(eb));
         }
         return batches;
     }
@@ -177,7 +216,10 @@ to_record_batches(duckdb::Connection &con, plume::dandelion::DataSetVec &sets, c
         auto sets = plume::dandelion::ParseResponseBody(*resp);
         if (sets.is_error()) return {grpc::StatusCode::INTERNAL, sets.error_msg()};
         auto owned_sets = std::move(sets).unwrap();                      // must be mutable: ImportBlockChunks swizzles
-        auto batches_res = to_record_batches(con, owned_sets, cc.plan->output_schema);
+
+        const auto out_cols = ast::output_of(**ast);
+        const std::string tz = sess.get_config("spark.sql.session.timeZone").value_or("UTC");
+        auto batches_res = to_record_batches(con, owned_sets, cc.plan->output_schema, out_cols, tz);
         if (!batches_res.ok()) return {grpc::StatusCode::INTERNAL, batches_res.status().ToString()};
         auto batches = *batches_res;
 

@@ -11,7 +11,7 @@ int main(int argc, char *argv[]) {
     spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] %v");
     spdlog::cfg::load_env_levels();
 
-    const std::string address = "0.0.0.0:15002";
+    const std::string address = "0.0.0.0:15003";
 
     plume_spark::SparkConnectServiceImpl service;
 

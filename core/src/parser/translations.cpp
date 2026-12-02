@@ -4,37 +4,40 @@
 
 namespace plume_spark::parser {
     namespace pe = plume::expr;
+    namespace pexe = plume::exec;
+
+    namespace {
+        constexpr plume::ColumnType ct(plume::TypeId id) { return {id, 0, 0}; }
+    }
 
     absl::StatusOr<plume::ColumnType> translate_col_type(const types::DataType &t) {
         switch (t.id()) {
             case types::TypeId::Null:
                 break;
             case types::TypeId::Boolean:
-                return plume::ColumnType{plume::TypeId::BOOLEAN, 0, 0};
+                return ct(plume::TypeId::BOOLEAN);
             case types::TypeId::Int8:
-                return plume::ColumnType{plume::TypeId::INT8, 0, 0};
+                return ct(plume::TypeId::INT8);
             case types::TypeId::Int16:
-                return plume::ColumnType{plume::TypeId::INT16, 0, 0};
+                return ct(plume::TypeId::INT16);
             case types::TypeId::Int32:
-                return plume::ColumnType{plume::TypeId::INT32, 0, 0};
+                return ct(plume::TypeId::INT32);
             case types::TypeId::Int64:
-                return plume::ColumnType{plume::TypeId::INT64, 0, 0};
+                return ct(plume::TypeId::INT64);
             case types::TypeId::Float32:
-                return plume::ColumnType{plume::TypeId::FLOAT, 0, 0};
+                return ct(plume::TypeId::FLOAT);
             case types::TypeId::Float64:
-                return plume::ColumnType{plume::TypeId::DOUBLE, 0, 0};
+                return ct(plume::TypeId::DOUBLE);
             case types::TypeId::Decimal:
                 return plume::ColumnType{plume::TypeId::DECIMAL, t.get_precision(), t.get_scale()};
             case types::TypeId::String:
-                return plume::ColumnType{plume::TypeId::VARCHAR, 0, 0};
+                return ct(plume::TypeId::VARCHAR);
             case types::TypeId::Date:
-                return plume::ColumnType{plume::TypeId::DATE, 0, 0};
+                return ct(plume::TypeId::DATE);
             case types::TypeId::Timestamp:
-                // todo: is this conversion correct? what is TIME?
-                return plume::ColumnType{plume::TypeId::TIME, 0, 0};
             case types::TypeId::TimestampNtz:
-                // todo: is this conversion correct? what is TIME?
-                return plume::ColumnType{plume::TypeId::TIME, 0, 0};
+                // plume doesn't have a timestamp type, use int64
+                return ct(plume::TypeId::INT64);
             case types::TypeId::Binary:
                 return absl::UnimplementedError("no translation for type Binary");
             case types::TypeId::List:
@@ -120,6 +123,7 @@ namespace plume_spark::parser {
             case ast::BinOp::Or:
                 return duckdb::ExpressionType::CONJUNCTION_OR;
         }
+        return absl::UnimplementedError("unimplemented binop type in translate_binop()");
     }
 
     absl::StatusOr<pe::ExprNode> translate_expr(const ast::Expression &expr, const std::map<ast::ColumnId, uint32_t> &pos) {
@@ -179,5 +183,112 @@ namespace plume_spark::parser {
             },
         };
         return std::visit(visitor, expr.node);
+    }
+
+    namespace {
+        constexpr bool is_integer_plume_type(const plume::TypeId id) {
+            switch (id) {
+                case plume::TypeId::INT32:
+                case plume::TypeId::INT64:
+                case plume::TypeId::HUGEINT:
+                case plume::TypeId::INT8:
+                case plume::TypeId::INT16:
+                    return true;
+                default:
+                    break;
+            }
+            return false;
+        }
+
+        constexpr bool is_numeric_plume_type(const plume::TypeId id) {
+            switch (id) {
+                case plume::TypeId::INT32:
+                case plume::TypeId::INT64:
+                case plume::TypeId::FLOAT:
+                case plume::TypeId::DOUBLE:
+                case plume::TypeId::DECIMAL:
+                case plume::TypeId::HUGEINT:
+                case plume::TypeId::INT8:
+                case plume::TypeId::INT16:
+                    return true;
+                default:
+                    break;
+            }
+            return false;
+        }
+
+        absl::StatusOr<plume::ColumnType> get_agg_func_type(const ast::AggFunc func, const plume::ColumnType *type) {
+            switch (func) {
+                case ast::AggFunc::CountStar:
+                case ast::AggFunc::Count:
+                    return ct(plume::TypeId::INT64);
+                case ast::AggFunc::Sum:
+                    if (type->id == plume::TypeId::DECIMAL) return absl::UnimplementedError("sum of decimal not implemented");
+                    if (is_integer_plume_type(type->id)) return ct(plume::TypeId::HUGEINT);
+                    if (type->id == plume::TypeId::DOUBLE) return ct(plume::TypeId::DOUBLE);
+                    return absl::InvalidArgumentError("unexpected type for sum agg func");
+                case ast::AggFunc::Avg:
+                    if (type->id == plume::TypeId::DECIMAL) return absl::UnimplementedError("avg of decimal not implemented");
+                    if (is_numeric_plume_type(type->id)) return ct(plume::TypeId::DOUBLE);
+                    return absl::InvalidArgumentError("unexpected type for avg agg func");
+                case ast::AggFunc::Min:
+                case ast::AggFunc::Max:
+                    return *type;
+            }
+            return absl::InvalidArgumentError("unexpected agg func");
+        }
+
+        constexpr std::string_view get_agg_func_name(const ast::AggFunc func) {
+            switch (func) {
+                case ast::AggFunc::CountStar:
+                    return "count_star";
+                case ast::AggFunc::Count:
+                    return "count";
+                case ast::AggFunc::Sum:
+                    return "sum";
+                case ast::AggFunc::Min:
+                    return "min";
+                case ast::AggFunc::Max:
+                    return "max";
+                case ast::AggFunc::Avg:
+                    return "avg";
+            }
+            return "";
+        }
+
+        constexpr size_t agg_arity(ast::AggFunc f) { return f == ast::AggFunc::CountStar ? 0 : 1; }
+
+        // Plume resolves kernels by exact argument type (no DuckDB binder), so widen the types
+        // that sum/avg have no overload for, as DuckDB's implicit casts would.
+        pe::ExprNode widen_agg_arg(ast::AggFunc f, pe::ExprNode arg) {
+            if (f != ast::AggFunc::Sum && f != ast::AggFunc::Avg) return arg;
+            switch (arg.return_type.id) {
+                case plume::TypeId::INT8:  return pe::ExprNode::Cast(std::move(arg), {plume::TypeId::INT16, 0, 0}, false);
+                case plume::TypeId::FLOAT: return pe::ExprNode::Cast(std::move(arg), {plume::TypeId::DOUBLE, 0, 0}, false);
+                default: return arg;
+            }
+        }
+    }
+
+    absl::StatusOr<plume::exec::AggregateSpec> translate_aggregate(const ast::AggCall &agg, const std::map<ast::ColumnId, uint32_t> &pos) {
+        if (agg.args.size() != agg_arity(agg.func)) {
+            return absl::InternalError(absl::StrCat("aggregate '", get_agg_func_name(agg.func), "' expects ",
+                                                    agg_arity(agg.func), " argument(s), got ", agg.args.size()));
+        }
+
+        pexe::AggregateSpec spec;
+        spec.func_name = get_agg_func_name(agg.func);
+        spec.distinct = agg.distinct;
+        spec.arguments.reserve(agg.args.size());
+        for (auto &expr : agg.args) {
+            auto arg = translate_expr(*expr, pos);
+            if (!arg.ok()) return arg.status();
+            auto widened_arg = widen_agg_arg(agg.func, *std::move(arg));
+            spec.arguments.push_back(std::move(widened_arg));
+        }
+        auto rt = get_agg_func_type(agg.func, spec.arguments.empty() ? nullptr : &spec.arguments[0].return_type);
+        if (!rt.ok()) return rt.status();
+        spec.return_type = *rt;
+        return spec;
     }
 }

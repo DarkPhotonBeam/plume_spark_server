@@ -32,6 +32,8 @@ namespace plume_spark {
         absl::StatusOr<ast::ExprPtr> build_expr(const ::spark::connect::Expression &exp, const Scope &scope);
         static absl::StatusOr<ast::ExprPtr> build_lit(const ::spark::connect::Expression_Literal &lit);
 
+        absl::StatusOr<ast::AggCall> build_agg_expr(const ::spark::connect::Expression &exp, const Scope &scope);
+
         absl::StatusOr<std::vector<ast::OutputColumn>> generate_columns(const catalog::DataSource &src);
 
         ast::ColumnId fresh_id() {

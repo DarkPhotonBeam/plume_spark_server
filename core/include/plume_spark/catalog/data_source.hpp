@@ -30,4 +30,18 @@ namespace plume_spark::catalog {
         Schema schema_;
         std::shared_ptr<plume::catalog::DataSource> plume_src_;
     };
+
+    inline std::string_view format_as(const Format f) {
+        switch (f) {
+            case Format::Parquet:
+                return "Parquet";
+            case Format::Csv:
+                return "Csv";
+            case Format::LocalTable:
+                return "Local";
+            default:
+                break;
+        }
+        return "Unknown";
+    }
 }

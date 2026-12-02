@@ -10,23 +10,98 @@ namespace plume_spark {
     namespace sc = ::spark::connect;
     using namespace ast;
 
-    static std::string expr_case_name(const sc::Expression &e) {
-        const auto *field = sc::Expression::descriptor()->FindFieldByNumber(e.expr_type_case());
-        if (!field) return "EXPR_TYPE_NOT_SET";
-        return std::string(field->name());
+    namespace {
+        using types::DataType;
+        using types::TypeId;
+
+        constexpr int kMaxDecimalPrecision = 38;   // Spark DecimalType.MAX_PRECISION (128-bit unscaled value)
+        constexpr int kSumExtraPrecision   = 10;   // Spark Sum.resultType: bounded(p + 10, s)
+        constexpr int kAvgExtraDigits      = 4;    // Spark Average.resultType: bounded(p + 4, s + 4)
+
+        std::string expr_case_name(const sc::Expression &e) {
+            const auto *field = sc::Expression::descriptor()->FindFieldByNumber(e.expr_type_case());
+            if (!field) return "EXPR_TYPE_NOT_SET";
+            return std::string(field->name());
+        }
+
+        std::string rel_case_name(const sc::Relation &r) {
+            const auto *field = sc::Relation::descriptor()->FindFieldByNumber(r.rel_type_case());
+            if (!field) return "REL_TYPE_NOT_SET";
+            return std::string(field->name());
+        }
+
+        std::string lit_case_name(const sc::Expression_Literal &l) {
+            const auto *field = sc::Expression_Literal::descriptor()->FindFieldByNumber(l.literal_type_case());
+            if (!field) return "LITERAL_TYPE_NOT_SET";
+            return std::string(field->name());
+        }
+
+        std::optional<AggFunc> agg_func_from_name(std::string_view name) {
+            static const std::unordered_map<std::string_view, AggFunc> funcs = {
+                {"count", AggFunc::Count},
+                {"avg", AggFunc::Avg},
+                {"mean", AggFunc::Avg},
+                {"sum", AggFunc::Sum},
+                {"min", AggFunc::Min},
+                {"max", AggFunc::Max},
+            };
+            auto it = funcs.find(name);
+            return it == funcs.end() ? std::nullopt : std::optional{it->second};
+        }
+
+        bool is_count_star(const sc::Expression &arg) {
+            if (arg.has_unresolved_star()) return true;
+            return arg.has_literal() && !arg.literal().has_null();
+        }
+
+        DataType bounded_decimal(int p, int s) {
+            return DataType::decimal(
+                static_cast<uint8_t>(std::min(p, kMaxDecimalPrecision)),
+                static_cast<uint8_t>(std::min(s, kMaxDecimalPrecision)) );
+        }
+
+        absl::StatusOr<DataType> agg_res_type(AggFunc f, const DataType *arg) {
+            switch (f) {
+                case AggFunc::CountStar:
+                case AggFunc::Count:
+                    return DataType::int64();
+                case AggFunc::Min:
+                case AggFunc::Max:
+                    return *arg;
+                case AggFunc::Sum:
+                    switch (arg->id()) {
+                        case TypeId::Int8:
+                        case TypeId::Int16:
+                        case TypeId::Int32:
+                        case TypeId::Int64:
+                            return DataType::int64();
+                        case TypeId::Float32:
+                        case TypeId::Float64:
+                            return DataType::float64();
+                        case TypeId::Decimal:
+                            return bounded_decimal(arg->get_precision() + kSumExtraPrecision, arg->get_scale());
+                        default:
+                            break;
+                    }
+                    break;
+                case AggFunc::Avg:
+                    if (arg->id() == TypeId::Decimal) {
+                        return bounded_decimal(arg->get_precision() + kAvgExtraDigits, arg->get_scale() + kAvgExtraDigits);
+                    }
+                    if (arg->is_numeric()) return DataType::float64();
+                    break;
+            }
+            return absl::InvalidArgumentError("aggregate function cannot be applied to the argument's type");
+        }
+
+        std::string default_agg_name(std::string_view fname, const sc::Expression &arg, bool distinct, AggFunc f) {
+            if (f == AggFunc::CountStar) return "count(1)";
+            std::string arg_name = arg.has_unresolved_attribute() ? arg.unresolved_attribute().unparsed_identifier() : "expr";
+            return absl::StrCat(fname, "(", distinct ? "DISTINCT " : "", arg_name, ")");
+        }
     }
 
-    static std::string rel_case_name(const sc::Relation &r) {
-        const auto *field = sc::Relation::descriptor()->FindFieldByNumber(r.rel_type_case());
-        if (!field) return "REL_TYPE_NOT_SET";
-        return std::string(field->name());
-    }
 
-    static std::string lit_case_name(const sc::Expression_Literal &l) {
-        const auto *field = sc::Expression_Literal::descriptor()->FindFieldByNumber(l.literal_type_case());
-        if (!field) return "LITERAL_TYPE_NOT_SET";
-        return std::string(field->name());
-    }
 
     absl::StatusOr<ExprPtr> AstBuilder::build_lit(const sc::Expression_Literal &lit) {
         switch (lit.literal_type_case()) {
@@ -228,6 +303,52 @@ namespace plume_spark {
         return absl::UnimplementedError(absl::StrCat("expression '", expr_case_name(exp), "' not implemented"));
     }
 
+    absl::StatusOr<AggCall> AstBuilder::build_agg_expr(const sc::Expression &exp, const Scope &scope) {
+        if (exp.has_alias()) {
+            auto c = build_agg_expr(exp.alias().expr(), scope);
+            if (!c.ok()) return c.status();
+            c->name = exp.alias().name(0);
+            return c;
+        }
+        if (!exp.has_unresolved_function()) {
+            return absl::UnimplementedError("only plain aggregate calls are supported");
+        }
+
+        const auto &uf = exp.unresolved_function();
+        const std::string &fname = uf.function_name();
+
+        auto func = agg_func_from_name(fname);
+        if (!func) return absl::UnimplementedError(absl::StrCat("agg func '", fname, "' not implemented"));
+        if (uf.arguments_size() != 1) {
+            return absl::InvalidArgumentError(absl::StrCat("'", fname, "' expects 1 arguments, got ", uf.arguments_size()));
+        }
+        const sc::Expression &arg_exp = uf.arguments(0);
+        const bool distinct = uf.is_distinct();
+
+        std::vector<ExprPtr> args;
+        if (*func == AggFunc::Count && !distinct && is_count_star(arg_exp)) {
+            func = AggFunc::CountStar;
+        } else {
+            auto arg = build_expr(arg_exp, scope);
+            if (!arg.ok()) return arg.status();
+            args.push_back(*std::move(arg));
+        }
+
+        auto type = agg_res_type(*func, args.empty() ? nullptr : &args[0]->type);
+        if (!type.ok()) return type.status();
+
+        const bool is_count = *func == AggFunc::Count || *func == AggFunc::CountStar;
+        return AggCall {
+            .id = fresh_id(),
+            .name = default_agg_name(fname, arg_exp, distinct, *func),
+            .func = *func,
+            .args = std::move(args),
+            .distinct = distinct,
+            .type = *std::move(type),
+            .nullable = !is_count,
+        };
+    }
+
     absl::StatusOr<RelPtr> AstBuilder::build(const spark::connect::Relation &root) {
         return build_rel(root);
     }
@@ -403,8 +524,37 @@ namespace plume_spark {
                 uint64_t limit = lim;
                 return std::make_unique<Relation>(Limit{.input = *std::move(input), .limit = limit});
             }
-            case spark::connect::Relation::kAggregate:
-                break;
+            case spark::connect::Relation::kAggregate: {
+                auto input = build_rel(rel.aggregate().input());
+                if (!input.ok()) return input.status();
+
+                auto input_cols = output_of(**input);
+                Scope scope{input_cols};
+
+                std::vector<NamedExpr> keys;
+                std::vector<AggCall> aggs;
+
+                for (const auto &ae : rel.aggregate().aggregate_expressions()) {
+                    auto e = build_agg_expr(ae, scope);
+                    if (!e.ok()) return e.status();
+                    aggs.push_back(*std::move(e));
+                }
+
+                for (const auto &ge : rel.aggregate().grouping_expressions()) {
+                    if (ge.expr_type_case() != sc::Expression::kUnresolvedAttribute) {
+                        return absl::UnimplementedError("grouping expressions other than column names are not implemented");
+                    }
+                    auto col = scope.lookup(ge.unresolved_attribute().unparsed_identifier());
+                    if (!col.ok()) return col.status();
+                    keys.push_back(NamedExpr {
+                        .id = (*col)->id,
+                        .name = (*col)->name,
+                        .expr = expr(Reference { .id = (*col)->id }, (*col)->type, (*col)->nullable),
+                    });
+                }
+
+                return std::make_unique<Relation>(Aggregate{*std::move(input), std::move(keys), std::move(aggs)});
+            }
             case spark::connect::Relation::kShowString:
                 break;
             case spark::connect::Relation::kUnknown:

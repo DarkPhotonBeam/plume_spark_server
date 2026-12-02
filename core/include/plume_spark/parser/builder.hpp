@@ -27,6 +27,8 @@ namespace plume_spark::parser {
         absl::StatusOr<Built> build_aggregate(const ast::Aggregate &a);
         absl::StatusOr<Built> build_join(const ast::Join &j);
 
+        absl::StatusOr<plume::parser::PlanBuilder::SharedOpNode> cast_agg_outputs(plume::parser::PlanBuilder::SharedOpNode node, const ast::Aggregate &a);
+
         absl::StatusOr<Built> build(const ast::Relation &rel);
 
         const ast::Relation &ast_;
