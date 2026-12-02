@@ -12,6 +12,7 @@ add_library(plume_spark_core
         src/util/uuid.cpp
         src/util/plan_format.cpp
         src/ast/relation.cpp
+        src/ast/format.cpp
         src/catalog/parquet.cpp
         src/catalog/csv.cpp
         src/catalog/data_source.cpp

@@ -30,8 +30,24 @@ namespace plume_spark::ast {
                 return output_of(*s.input);
             },
             [](const Aggregate &a) {
-                // todo: add aggregate function outputs
-                return output_of(*a.input);
+                std::vector<OutputColumn> cols;
+                for (auto &k : a.keys) {
+                    cols.push_back(OutputColumn{
+                        .id = k.id,
+                        .name = k.name,
+                        .type = k.expr->type,
+                        .nullable = k.expr->nullable,
+                    });
+                }
+                for (auto &agg : a.aggs) {
+                    cols.push_back(OutputColumn{
+                        .id = agg.id,
+                        .name = agg.name,
+                        .type = agg.type,
+                        .nullable = agg.nullable,
+                    });
+                }
+                return cols;
             },
             [](const Join &j) {
                 // todo: add joined outputs
