@@ -417,10 +417,6 @@ namespace plume_spark::parser {
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_join(const ast::Join &j) {
-        if (j.type == ast::JoinType::Cross) {
-            return absl::UnimplementedError("cross join");
-        }
-
         auto left = build(*j.left);
         if (!left.ok()) return left.status();
         auto right = build(*j.right);
@@ -428,9 +424,6 @@ namespace plume_spark::parser {
 
         auto kind = translate_join_type(j.type);
         if (!kind.ok()) return kind.status();
-        if (!j.condition) {
-            return absl::UnimplementedError("join without condition");
-        }
 
         const auto left_size_orig = static_cast<uint32_t>(left->node->output_schema.columns.size());
         const auto right_size_orig = static_cast<uint32_t>(right->node->output_schema.columns.size());
@@ -439,8 +432,9 @@ namespace plume_spark::parser {
         plume::parser::PlanBuilder::SharedOpNode right_node = right->node;
 
         // split the condition into equi keys and residual predicates
+        // no condition (a cross product): no equi keys and no residual, so the constant key below matches every pair
         std::vector<const ast::Expression *> conjuncts;
-        collect_conjuncts(*j.condition, conjuncts);
+        if (j.condition) collect_conjuncts(*j.condition, conjuncts);
 
         std::vector<uint32_t> left_keys;
         std::vector<uint32_t> right_keys;
