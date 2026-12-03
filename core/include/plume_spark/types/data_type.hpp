@@ -93,7 +93,12 @@ namespace plume_spark::types {
                 case arrow::Type::DOUBLE:
                     return float64();
                 case arrow::Type::STRING:
+                case arrow::Type::LARGE_STRING:
                     return string();
+                case arrow::Type::DECIMAL128: {
+                    const auto &d = static_cast<const arrow::Decimal128Type &>(t);
+                    return decimal(static_cast<uint8_t>(d.precision()), static_cast<uint8_t>(d.scale()));
+                }
                 case arrow::Type::BINARY:
                     return binary();
                 case arrow::Type::DATE32:
