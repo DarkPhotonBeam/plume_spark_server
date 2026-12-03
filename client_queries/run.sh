@@ -36,4 +36,4 @@ else
 fi
 
 printf 'Running %s with %s backend and data prefix %s\n' "$script" "$target" "$prefix"
-PLUME_REMOTE="$remote" PLUME_DATA_PREFIX="$prefix" uv run --project "$here" "$script"
+PLUME_TARGET="$target" PLUME_LOCAL_PREFIX="$spark_src_prefix" PLUME_REMOTE="$remote" PLUME_DATA_PREFIX="$prefix" uv run --project "$here" "$script"

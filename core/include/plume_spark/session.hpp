@@ -1,7 +1,11 @@
 #pragma once
 #include <map>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
+
+#include "spark/connect/common.pb.h"
 
 #include "plume_spark/config_defaults.hpp"
 
@@ -27,8 +31,25 @@ namespace plume_spark {
             std::lock_guard lock(mu_);
             for (const auto &[k, v] : pairs) config_.insert_or_assign(k, v);
         }
+
+        // DataFrame.persist() bookkeeping. Nothing is cached (results are recomputed), but the storage level is
+        // remembered so DataFrame.storageLevel answers like Spark. `relation_key` is the serialized Relation.
+        void set_storage_level(std::string relation_key, const ::spark::connect::StorageLevel &level) {
+            std::lock_guard lock(mu_);
+            storage_levels_.insert_or_assign(std::move(relation_key), level);
+        }
+        void clear_storage_level(const std::string &relation_key) {
+            std::lock_guard lock(mu_);
+            storage_levels_.erase(relation_key);
+        }
+        std::optional<::spark::connect::StorageLevel> storage_level(const std::string &relation_key) const {
+            std::lock_guard lock(mu_);
+            if (auto it = storage_levels_.find(relation_key); it != storage_levels_.end()) return it->second;
+            return std::nullopt;
+        }
     private:
         mutable std::mutex mu_;
         std::map<std::string, std::string, std::less<>> config_;
+        std::map<std::string, ::spark::connect::StorageLevel> storage_levels_;
     };
 }

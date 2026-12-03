@@ -32,12 +32,15 @@ namespace plume_spark::catalog {
             return src;
         }
 
-        absl::StatusOr<std::shared_ptr<arrow::Schema> > arrow_schema_from_footer(const std::vector<uint8_t> &bytes) {
+        // check_codecs: plume's parquet stage only decodes uncompressed and snappy pages (local files are read
+        // through Arrow, which decodes all of them)
+        absl::StatusOr<std::shared_ptr<arrow::Schema> > arrow_schema_from_footer(const std::vector<uint8_t> &bytes,
+                                                                                const bool check_codecs = true) {
             if (bytes.size() < 8) return absl::InvalidArgumentError("footer too short");
             std::shared_ptr<parquet::FileMetaData> md;
             try {
                 md = parquet::FileMetaData::Make(bytes.data(), static_cast<int64_t>(bytes.size() - 8));
-                for (int g = 0; g < md->num_row_groups(); ++g) {
+                for (int g = 0; check_codecs && g < md->num_row_groups(); ++g) {
                     auto rg = md->RowGroup(g);
                     for (int c = 0; c < rg->num_columns(); ++c) {
                         auto codec = rg->ColumnChunk(c)->compression();
@@ -92,18 +95,24 @@ namespace plume_spark::catalog {
         return ResolvedParquet{*std::move(src), *std::move(schema)};
     }
 
-    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::parquet(std::string name, std::vector<std::string> urls) {
-        auto src = resolve_with_plume(std::move(name), std::move(urls));
-        if (!src.ok()) return src.status();
+    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::parquet(std::vector<std::string> paths) {
+        auto local = paths_are_local(paths);
+        if (!local.ok()) return local.status();
 
-        auto arr_schema = arrow_schema_from_footer((*src)->footer_bytes.at(0));
+        auto src = std::static_pointer_cast<pc::RemoteParquetDataSource>(
+            pc::CreateRemoteParquetSource(unique_source_name("pq"), paths));
+        if (auto st = resolve_plume_source(*src); !st.ok()) return st;
+
+        auto arr_schema = arrow_schema_from_footer(src->footer_bytes.at(0), /*check_codecs=*/!*local);
         if (!arr_schema.ok()) return arr_schema.status();
 
         auto schema = schema_from_arrow(**arr_schema);
         if (!schema.ok()) return schema.status();
 
-        auto data_source = std::make_shared<const DataSource>(Key{}, Format::Parquet, *std::move(schema), *std::move(src));
+        if (*local) {
+            return local_files(Format::Parquet, *src, std::move(paths), *std::move(schema));
+        }
 
-        return data_source;
+        return std::make_shared<const DataSource>(Key{}, Format::Parquet, *std::move(schema), std::move(src));
     }
 }

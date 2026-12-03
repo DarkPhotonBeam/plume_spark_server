@@ -1,6 +1,13 @@
 #include "plume_spark/ast_builder.hpp"
 #include <spdlog/spdlog.h>
 #include <plume/catalog/parquet.hpp>
+#include <absl/strings/ascii.h>
+#include <absl/strings/match.h>
+#include <arrow/buffer.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/reader.h>
+#include <arrow/table.h>
+#include <map>
 
 #include "plume_spark/catalog/parquet.hpp"
 #include "plume_spark/ast/expression.hpp"
@@ -498,15 +505,42 @@ namespace plume_spark {
     }
 
     static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_data_source(const sc::Read_DataSource &ds) {
-        auto &format = ds.format();
-        std::vector<std::string> paths;
-        for (auto &p : ds.paths()) {
-            paths.push_back(p);
+        // like Spark with the default spark.sql.sources.default
+        const std::string format = ds.has_format() ? absl::AsciiStrToLower(ds.format()) : "parquet";
+        if (ds.has_schema() && !ds.schema().empty()) {
+            return absl::UnimplementedError("reading with a user-specified schema is not supported yet");
         }
+        std::vector<std::string> paths(ds.paths().begin(), ds.paths().end());
+        const std::map<std::string, std::string> options(ds.options().begin(), ds.options().end());
+
         if (format == "parquet") {
-            return catalog::DataSource::parquet("pq", std::move(paths));
+            for (const auto &[key, _] : options) {
+                if (!absl::EqualsIgnoreCase(key, "path")) {
+                    return absl::UnimplementedError(absl::StrCat("parquet option '", key, "' is not supported"));
+                }
+            }
+            return catalog::DataSource::parquet(std::move(paths));
+        }
+        if (format == "csv") {
+            auto opts = catalog::CsvOptions::from_spark(options);
+            if (!opts.ok()) return opts.status();
+            return catalog::DataSource::csv(std::move(paths), *opts);
         }
         return absl::UnimplementedError("the data source format " + format + " is not supported");
+    }
+
+    // Spark Connect LocalRelation: the client's data, inline as an Arrow IPC stream
+    static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_local_relation(const sc::LocalRelation &lr) {
+        if (!lr.has_data()) {
+            return absl::UnimplementedError("a LocalRelation without data (schema only) is not supported yet");
+        }
+        auto buf = arrow::Buffer::FromString(lr.data());
+        auto reader = arrow::ipc::RecordBatchStreamReader::Open(std::make_shared<arrow::io::BufferReader>(buf));
+        if (!reader.ok()) return absl::InvalidArgumentError("LocalRelation data: " + reader.status().ToString());
+        auto table = (*reader)->ToTable();
+        if (!table.ok()) return absl::InvalidArgumentError("LocalRelation data: " + table.status().ToString());
+        // the Arrow schema already carries the names and types of LocalRelation.schema (pyspark builds the batch from it)
+        return catalog::DataSource::local_relation(*std::move(table));
     }
 
     absl::StatusOr<std::vector<OutputColumn>> AstBuilder::generate_columns(const catalog::DataSource &src) {
@@ -516,7 +550,7 @@ namespace plume_spark {
                 .id = fresh_id(),
                 .name = name,
                 .type = type,
-                .nullable = nullable,
+                .nullable = true, // like Spark: columns read from files are always nullable
             });
         }
         return out;
@@ -647,6 +681,19 @@ namespace plume_spark {
 
                 return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
             }
+            case spark::connect::Relation::kLocalRelation:
+            {
+                auto ds = get_local_relation(rel.local_relation());
+                if (!ds.ok()) return ds.status();
+
+                auto cols = generate_columns(**ds);
+                if (!cols.ok()) return cols.status();
+
+                return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
+            }
+            case spark::connect::Relation::kCachedLocalRelation:
+                return absl::UnimplementedError(
+                    "CachedLocalRelation (createDataFrame data above spark.sql.session.localRelationCacheThreshold) is not supported");
             case spark::connect::Relation::kProject:
             {
                 auto input = build_rel(rel.project().input());

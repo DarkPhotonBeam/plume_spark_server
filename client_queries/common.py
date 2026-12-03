@@ -14,6 +14,27 @@ def data(name: str) -> str:
 	return prefix.rstrip("/") + "/" + name.lstrip("/")
 
 
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+
+def local_data(name: str) -> str:
+	"""A dataset by its local filesystem path, on both targets (the plume server must run on this machine).
+	The directory comes from $PLUME_LOCAL_PREFIX, which run.sh sets to the spark data prefix."""
+	prefix = os.environ["PLUME_LOCAL_PREFIX"]
+	return prefix.rstrip("/") + "/" + name.lstrip("/")
+
+
+def fixture(name: str, remote: bool = False) -> str:
+	"""A file from client_queries/data/, by its absolute local path.
+
+	With remote=True the plume target gets its URL under $PLUME_FIXTURE_URL instead (default
+	http://localhost:8001/, e.g. `python3 -m http.server -d client_queries/data 8001`); spark reads
+	the local file either way."""
+	if remote and os.environ.get("PLUME_TARGET") == "plume":
+		return os.environ.get("PLUME_FIXTURE_URL", "http://localhost:8001/").rstrip("/") + "/" + name
+	return os.path.join(FIXTURES, name)
+
+
 def emit(df) -> None:
 	start = time.perf_counter()
 	pdf = df.toPandas()   # plan + execute + Arrow transfer: the part worth timing
