@@ -371,6 +371,20 @@ namespace plume_spark::parser {
     }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_join(const ast::Join &j) {
+        if (j.type == ast::JoinType::Cross) {
+            return absl::UnimplementedError("cross join");
+        }
+
+        auto left = build(*j.left);
+        if (!left.ok()) return left.status();
+        auto right = build(*j.right);
+        if (!right.ok()) return right.status();
+
+        const auto left_size_orig = static_cast<uint32_t>(left->node->output_schema.columns.size());
+        const auto right_size_orig = static_cast<uint32_t>(right->node->output_schema.columns.size());
+
+        
+
         return absl::UnimplementedError("build_join not implemented");
     }
 
@@ -412,7 +426,8 @@ namespace plume_spark::parser {
             [this](const ast::Limit &l) -> R { return build_limit(l); },
             [this](const ast::Sort &s) -> R { return build_sort(s); },
             [this](const ast::Aggregate &a) -> R { return build_aggregate(a); },
-            [this](const ast::Join &j) -> R { return build_join(j); }
+            [this](const ast::Join &j) -> R { return build_join(j); },
+            [this](const ast::SubqueryAlias &sa) -> R { return build(*sa.input); },
         };
         return std::visit(visitor, rel.node);
     }

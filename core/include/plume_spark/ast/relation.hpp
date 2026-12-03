@@ -3,6 +3,8 @@
 #include <variant>
 #include <string>
 #include <vector>
+#include <absl/functional/function_ref.h>
+#include <optional>
 
 #include "plume_spark/ast/common.hpp"
 #include "plume_spark/ast/expression.hpp"
@@ -14,6 +16,7 @@ namespace plume_spark::ast {
         ColumnId id;
         std::string name;
         ExprPtr expr;
+        std::string qualifier;
     };
 
     struct Relation;
@@ -52,13 +55,13 @@ namespace plume_spark::ast {
         std::vector<AggCall> aggs;
     };
 
-    enum class JoinType { LeftOuter, /* ... */ };
+    enum class JoinType { Inner, LeftOuter, RightOuter, FullOuter, LeftSemi, LeftAnti, Cross };
 
     struct Join {
         RelPtr left;
         RelPtr right;
         JoinType type;
-        ExprPtr condition;
+        ExprPtr condition; // null -> no condition
     };
 
     enum class SortDir { Asc, Desc };
@@ -70,7 +73,6 @@ namespace plume_spark::ast {
         NullOrder nulls;
     };
 
-    // todo: null ordering per Sort or key?
     struct Sort {
         RelPtr input;
         std::vector<SortKey> keys;
@@ -81,11 +83,17 @@ namespace plume_spark::ast {
         uint64_t limit;
     };
 
-    struct Relation {
-        std::variant<Read, Filter, Project, Aggregate, Join, Sort, Limit> node;
+    struct SubqueryAlias {
+        RelPtr input;
+        std::string alias;
     };
 
+    struct Relation {
+        std::optional<int64_t> plan_id;
+        std::variant<Read, Filter, Project, Aggregate, Join, Sort, Limit, SubqueryAlias> node;
+    };
 
+    void for_each_child(const Relation &r, absl::FunctionRef<void(const Relation &)> f);
 
     std::vector<OutputColumn> output_of(const Relation &r);
 }

@@ -16,6 +16,7 @@ namespace plume_spark::ast {
     struct OutputColumn {
         ColumnId id;
         std::string name;
+        std::string qualifier;
         types::DataType type;
         bool nullable;
     };

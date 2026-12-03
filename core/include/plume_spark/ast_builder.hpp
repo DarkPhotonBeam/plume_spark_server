@@ -1,4 +1,6 @@
 #pragma once
+#include <string>
+#include <span>
 #include <absl/status/statusor.h>
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
@@ -7,20 +9,17 @@
 
 
 namespace plume_spark {
+
+
     struct Scope {
         std::span<const ast::OutputColumn> cols;
+        std::span<const ast::Relation *const> inputs;
 
-        absl::StatusOr<const ast::OutputColumn *> lookup(std::string_view name) const {
-            const ast::OutputColumn *found = nullptr;
-            for (const auto &c : cols) {
-                if (!absl::EqualsIgnoreCase(c.name, name)) continue;
-                if (found) return absl::InvalidArgumentError(absl::StrCat("ambiguous column '", name, "'"));
-                found = &c;
-            }
-            if (!found) return absl::InvalidArgumentError(absl::StrCat("column '", name, "' not found"));
-            return found;
-        }
+        absl::StatusOr<const ast::OutputColumn *> lookup(std::span<const std::string> parts) const;
+        absl::StatusOr<const ast::OutputColumn *> lookup(std::span<const std::string> parts, int64_t plan_id) const;
     };
+
+
 
     class AstBuilder {
     public:

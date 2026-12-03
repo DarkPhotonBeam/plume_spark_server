@@ -291,4 +291,24 @@ namespace plume_spark::parser {
         spec.return_type = *rt;
         return spec;
     }
+
+    absl::StatusOr<plume::exec::JoinKind> translate_join_type(ast::JoinType type) {
+        // todo: all mappings correct?
+        switch (type) {
+            case ast::JoinType::Inner:
+                return pexe::JoinKind::INNER;
+            case ast::JoinType::LeftOuter:
+                return pexe::JoinKind::LEFT;
+            case ast::JoinType::RightOuter:
+                return pexe::JoinKind::RIGHT;
+            case ast::JoinType::FullOuter:
+                return pexe::JoinKind::OUTER;
+            case ast::JoinType::LeftSemi:
+                return pexe::JoinKind::SEMI;
+            case ast::JoinType::LeftAnti:
+                return pexe::JoinKind::ANTI;
+            default:
+                return absl::UnimplementedError("unsupported join type");
+        }
+    }
 }
