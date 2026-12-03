@@ -6,6 +6,9 @@
 #include "plume/execution/operators/filter.hpp"
 #include "plume/execution/operators/limit.hpp"
 #include "plume/execution/operators/sort.hpp"
+#include "plume/execution/operators/join.hpp"
+#include <numeric>
+#include <tuple>
 #include "plume/parser/converter.hpp"
 #include "plume_spark/parser/translations.hpp"
 #include "plume_spark/util/casts.hpp"
@@ -14,6 +17,49 @@ namespace plume_spark::parser {
     namespace pp = plume::parser;
     namespace pe = plume::expr;
     namespace pexe = plume::exec;
+
+    namespace {
+        // flattens nested ANDs into their leaves
+        void collect_conjuncts(const ast::Expression &e, std::vector<const ast::Expression *> &out) {
+            if (const auto *bin = std::get_if<ast::Binary>(&e.node); bin != nullptr && bin->op == ast::BinOp::And) {
+                collect_conjuncts(*bin->lhs, out);
+                collect_conjuncts(*bin->rhs, out);
+                return;
+            }
+            out.push_back(&e);
+        }
+
+        void collect_refs(const ast::Expression &e, std::vector<ast::ColumnId> &out) {
+            auto visitor = util::overloaded{
+                [&](const ast::Unary &u) { collect_refs(*u.expr, out); },
+                [&](const ast::Binary &b) { collect_refs(*b.lhs, out); collect_refs(*b.rhs, out); },
+                [&](const ast::Reference &r) { out.push_back(r.id); },
+                [](const ast::Literal &) {},
+                [&](const ast::Cast &c) { collect_refs(*c.expr, out); },
+                [&](const ast::Coalesce &c) { for (const auto &a : c.args) collect_refs(*a, out); },
+            };
+            std::visit(visitor, e.node);
+        }
+
+        enum class Side { None, Left, Right, Both };
+
+        // which join input(s) the columns referenced by `e` come from
+        absl::StatusOr<Side> side_of(const ast::Expression &e, const std::map<ast::ColumnId, uint32_t> &left,
+                                     const std::map<ast::ColumnId, uint32_t> &right) {
+            std::vector<ast::ColumnId> refs;
+            collect_refs(e, refs);
+            bool l = false, r = false;
+            for (const auto &id : refs) {
+                if (left.contains(id)) l = true;
+                else if (right.contains(id)) r = true;
+                else return absl::InternalError("join condition references a column of neither input");
+            }
+            if (l && r) return Side::Both;
+            if (l) return Side::Left;
+            if (r) return Side::Right;
+            return Side::None;
+        }
+    }
 
     uint32_t PlumeBuilder::split_count(uint64_t estimated_rows) const {
         if (cfg_.max_splits <= 1 || cfg_.target_rows_per_split == 0) {
@@ -380,12 +426,169 @@ namespace plume_spark::parser {
         auto right = build(*j.right);
         if (!right.ok()) return right.status();
 
+        auto kind = translate_join_type(j.type);
+        if (!kind.ok()) return kind.status();
+        if (!j.condition) {
+            return absl::UnimplementedError("join without condition");
+        }
+
         const auto left_size_orig = static_cast<uint32_t>(left->node->output_schema.columns.size());
         const auto right_size_orig = static_cast<uint32_t>(right->node->output_schema.columns.size());
 
-        
+        plume::parser::PlanBuilder::SharedOpNode left_node = left->node;
+        plume::parser::PlanBuilder::SharedOpNode right_node = right->node;
 
-        return absl::UnimplementedError("build_join not implemented");
+        // split the condition into equi keys and residual predicates
+        std::vector<const ast::Expression *> conjuncts;
+        collect_conjuncts(*j.condition, conjuncts);
+
+        std::vector<uint32_t> left_keys;
+        std::vector<uint32_t> right_keys;
+        std::vector<const ast::Expression *> residuals;
+
+        // returns the column index of `e` in `node`, appending a computed column if needed
+        auto key_column = [this](plume::parser::PlanBuilder::SharedOpNode &node, const ast::Expression &e,
+                                 const std::map<ast::ColumnId, uint32_t> &pos) -> absl::StatusOr<uint32_t> {
+            if (auto *ref = std::get_if<ast::Reference>(&e.node)) {
+                auto it = pos.find(ref->id);
+                if (it == pos.end()) return absl::InternalError("join key column not found");
+                return it->second;
+            }
+            auto value = translate_expr(e, pos);
+            if (!value.ok()) return value.status();
+            auto type = value->return_type;
+            uint32_t idx;
+            std::tie(node, idx) = builder_.AppendColumn(std::move(node), *std::move(value), type);
+            return idx;
+        };
+
+        for (const auto *c : conjuncts) {
+            const auto *bin = std::get_if<ast::Binary>(&c->node);
+            if (bin == nullptr || bin->op != ast::BinOp::Eq || !(bin->lhs->type == bin->rhs->type)) {
+                residuals.push_back(c);
+                continue;
+            }
+            auto ls = side_of(*bin->lhs, left->pos, right->pos);
+            if (!ls.ok()) return ls.status();
+            auto rs = side_of(*bin->rhs, left->pos, right->pos);
+            if (!rs.ok()) return rs.status();
+
+            const ast::Expression *l_expr;
+            const ast::Expression *r_expr;
+            if (*ls == Side::Left && *rs == Side::Right) {
+                l_expr = bin->lhs.get();
+                r_expr = bin->rhs.get();
+            } else if (*ls == Side::Right && *rs == Side::Left) {
+                l_expr = bin->rhs.get();
+                r_expr = bin->lhs.get();
+            } else {
+                residuals.push_back(c);
+                continue;
+            }
+
+            auto lk = key_column(left_node, *l_expr, left->pos);
+            if (!lk.ok()) return lk.status();
+            auto rk = key_column(right_node, *r_expr, right->pos);
+            if (!rk.ok()) return rk.status();
+            left_keys.push_back(*lk);
+            right_keys.push_back(*rk);
+        }
+        const bool has_equi_keys = !left_keys.empty();
+
+        // without equi keys, join on a constant key
+        bool is_broadcast_join = false;
+        if (!has_equi_keys) {
+            is_broadcast_join = *kind == pexe::JoinKind::INNER;
+            const auto broadcast_type = plume::ColumnType{plume::TypeId::INT32};
+            uint32_t lk, rk;
+            std::tie(left_node, lk) = builder_.AppendColumn(std::move(left_node),
+                pe::ExprNode::Constant(duckdb::Value::INTEGER(0), broadcast_type), broadcast_type);
+            std::tie(right_node, rk) = builder_.AppendColumn(std::move(right_node),
+                pe::ExprNode::Constant(duckdb::Value::INTEGER(0), broadcast_type), broadcast_type);
+            left_keys.push_back(lk);
+            right_keys.push_back(rk);
+        }
+
+        const auto left_size = static_cast<uint32_t>(left_node->output_schema.columns.size());
+        const auto right_size = static_cast<uint32_t>(right_node->output_schema.columns.size());
+
+        auto t = std::make_shared<pexe::JoinTemplate>(left_keys, right_keys, right_node->output_schema, *kind);
+
+        // residual predicates are evaluated against the natural (left ++ right) layout
+        if (!residuals.empty()) {
+            std::map<ast::ColumnId, uint32_t> combined_pos = left->pos;
+            for (const auto &[id, idx] : right->pos) {
+                combined_pos[id] = idx + left_size;
+            }
+            std::vector<pe::ExprNode> preds;
+            preds.reserve(residuals.size());
+            for (const auto *r : residuals) {
+                auto pred = translate_expr(*r, combined_pos);
+                if (!pred.ok()) return pred.status();
+                preds.push_back(*std::move(pred));
+            }
+            t->has_residual = true;
+            t->residual = preds.size() == 1
+                ? std::move(preds[0])
+                : pe::ExprNode::Conjunction(duckdb::ExpressionType::CONJUNCTION_AND, std::move(preds));
+        }
+
+        // partitioning
+        uint32_t probe_partitions;
+        uint32_t build_partitions;
+        std::vector<uint32_t> probe_split_columns;
+        std::vector<uint32_t> build_split_columns;
+        if (is_broadcast_join) {
+            probe_partitions = cfg_.max_splits;
+            build_partitions = 1;
+            probe_split_columns.resize(left_size_orig);
+            std::iota(probe_split_columns.begin(), probe_split_columns.end(), 0);
+        } else if (!has_equi_keys) {
+            // every row matches the constant key: a single partition
+            probe_partitions = 1;
+            build_partitions = 1;
+            probe_split_columns = left_keys;
+            build_split_columns = right_keys;
+        } else {
+            probe_partitions = cfg_.max_splits;
+            build_partitions = cfg_.max_splits;
+            probe_split_columns = left_keys;
+            build_split_columns = right_keys;
+        }
+
+        plume::Schema natural = pexe::JoinSchema(*t, left_node->output_schema);
+        plume::parser::PlanBuilder::SharedOpNode cur = builder_.Join(left_node, right_node, std::move(t), natural,
+            std::move(probe_split_columns), std::move(build_split_columns), probe_partitions, build_partitions);
+
+        const bool has_right = *kind != pexe::JoinKind::SEMI && *kind != pexe::JoinKind::ANTI;
+
+        // remove appended key columns
+        if (left_size != left_size_orig || (has_right && right_size != right_size_orig)) {
+            auto proj = std::make_shared<pexe::ProjectionTemplate>();
+            plume::Schema out;
+            auto add = [&](uint32_t natural_idx) {
+                const plume::Column &col = natural.columns[natural_idx];
+                proj->projections.push_back(pe::ExprNode::Reference(natural_idx, col.type));
+                out.columns.push_back(col);
+            };
+            for (uint32_t i = 0; i < left_size_orig; i++) add(i);
+            if (has_right) {
+                for (uint32_t i = 0; i < right_size_orig; i++) add(left_size + i);
+            }
+            cur = builder_.After(std::move(cur), std::move(proj), std::move(out));
+        }
+
+        std::map<ast::ColumnId, uint32_t> new_pos = std::move(left->pos);
+        if (has_right) {
+            for (const auto &[id, idx] : right->pos) {
+                new_pos[id] = idx + left_size_orig;
+            }
+        }
+
+        return Built{
+            .node = cur,
+            .pos = std::move(new_pos),
+        };
     }
 
     absl::StatusOr<plume::parser::PlanBuilder::SharedOpNode> PlumeBuilder::cast_agg_outputs(

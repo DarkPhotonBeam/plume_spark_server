@@ -54,7 +54,12 @@ namespace plume_spark::ast {
         [[nodiscard]] bool is_null() const { return std::holds_alternative<std::monostate>(value.v); }
     };
 
-    using ExprNodeType = std::variant<Unary, Binary, Reference, Literal, Cast>;
+    // first non-null argument; all arguments share the result type
+    struct Coalesce {
+        std::vector<ExprPtr> args;
+    };
+
+    using ExprNodeType = std::variant<Unary, Binary, Reference, Literal, Cast, Coalesce>;
 
     struct Expression {
         plume_spark::types::DataType type;

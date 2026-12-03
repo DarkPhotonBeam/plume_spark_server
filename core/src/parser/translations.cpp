@@ -181,6 +181,16 @@ namespace plume_spark::parser {
                 if (!val.ok()) return val.status();
                 return pe::ExprNode::Constant(*val, *t);
             },
+            [&](const ast::Coalesce &c) -> absl::StatusOr<pe::ExprNode> {
+                std::vector<pe::ExprNode> children;
+                children.reserve(c.args.size());
+                for (const auto &a : c.args) {
+                    auto child = translate_expr(*a, pos);
+                    if (!child.ok()) return child.status();
+                    children.push_back(*std::move(child));
+                }
+                return pe::ExprNode::Operator(duckdb::ExpressionType::OPERATOR_COALESCE, *t, std::move(children));
+            },
         };
         return std::visit(visitor, expr.node);
     }
