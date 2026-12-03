@@ -317,6 +317,8 @@ namespace plume_spark::parser {
                 return pexe::JoinKind::SEMI;
             case ast::JoinType::LeftAnti:
                 return pexe::JoinKind::ANTI;
+            case ast::JoinType::Cross: // an inner join; without a condition, a cross product
+                return pexe::JoinKind::INNER;
             default:
                 return absl::UnimplementedError("unsupported join type");
         }

@@ -535,10 +535,7 @@ namespace plume_spark {
     // using column once, then the remaining left columns, then the remaining right columns.
     absl::StatusOr<RelPtr> AstBuilder::build_using_join(RelPtr left, RelPtr right, const JoinType type,
             const google::protobuf::RepeatedPtrField<std::string> &using_columns, const std::optional<int64_t> plan_id) {
-        if (type == JoinType::Cross) {
-            return absl::InvalidArgumentError("cross join cannot have using columns");
-        }
-
+        // a Cross USING join behaves like an inner one (Spark treats Cross as InnerLike); it takes the default branches below
         const auto left_cols = output_of(*left);
         const auto right_cols = output_of(*right);
 
@@ -758,7 +755,8 @@ namespace plume_spark {
                     return build_using_join(*std::move(left), *std::move(right), join_type, j.using_columns(), plan_id);
                 }
                 if (!j.has_join_condition()) {
-                    return absl::UnimplementedError("joins without join condition (cross join)");
+                    // cross product, e.g. crossJoin() or join() without `on`; Spark allows this for every join type
+                    return std::make_unique<Relation>(plan_id, Join{*std::move(left), *std::move(right), join_type, nullptr});
                 }
 
                 auto input_cols = output_of(**left);
