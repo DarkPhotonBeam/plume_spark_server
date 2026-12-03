@@ -99,8 +99,126 @@ namespace plume_spark {
             std::string arg_name = arg.has_unresolved_attribute() ? arg.unresolved_attribute().unparsed_identifier() : "expr";
             return absl::StrCat(fname, "(", distinct ? "DISTINCT " : "", arg_name, ")");
         }
+
+        absl::StatusOr<std::vector<std::string>> parse_identifier(std::string_view s) {
+            std::vector<std::string> parts;
+            std::string cur;
+            bool quoted = false;
+            for (size_t i = 0; i < s.size(); ++i) {
+                const char ch = s[i];
+                if (quoted) {
+                    if (ch != '`') cur += ch;
+                    else if (i + 1 < s.size() && s[i + 1] == '`') { cur += '`'; ++i; }   // `` = literal backtick
+                    else quoted = false;
+                } else if (ch == '`') {
+                    quoted = true;
+                } else if (ch == '.') {
+                    parts.push_back(std::exchange(cur, {}));
+                } else {
+                    cur += ch;
+                }
+            }
+            if (quoted) return absl::InvalidArgumentError(absl::StrCat(absl::StrCat("empty name part in identifier '", s, "'")));
+            parts.push_back(std::move(cur));
+            if (std::ranges::any_of(parts, &std::string::empty)) return absl::InvalidArgumentError("empty backtick quote");
+            return parts;
+        }
+
+        std::string display(std::span<const std::string> parts) { return absl::StrJoin(parts, "."); }
+
+        // Only `name` and `qualifier.name` are supported (no struct fields, no catalog.db.table qualifiers).
+        absl::Status check_parts(std::span<const std::string> parts) {
+            if (parts.empty()) return absl::InvalidArgumentError("empty column name");
+            if (parts.size() > 2) {
+                return absl::UnimplementedError(absl::StrCat(
+                    "column '", display(parts), "': nested field access or multi-part qualifiers are not supported"));
+            }
+            return absl::OkStatus();
+        }
+
+        // Case-insensitive, like Spark's default resolver (spark.sql.caseSensitive=false).
+        // One part matches the name regardless of qualifier; two parts need qualifier and name.
+        bool matches(const ast::OutputColumn &c, std::span<const std::string> parts) {
+            switch (parts.size()) {
+                case 1: return absl::EqualsIgnoreCase(c.name, parts[0]);
+                case 2: return absl::EqualsIgnoreCase(c.qualifier, parts[0]) && absl::EqualsIgnoreCase(c.name, parts[1]);
+                default: return false;
+            }
+        }
+
+        struct PlanHit {
+            const ast::Relation *rel;
+            int depth;
+        };
+
+        void find_plan(const ast::Relation &r, int64_t const plan_id, const int depth, std::vector<PlanHit> &out) {
+            if (r.plan_id == plan_id) {
+                out.push_back({&r, depth});
+                return;
+            }
+            // TODO once Union exists: treat it as a leaf (Spark doesn't search inside Union)
+            for_each_child(r, [&](const ast::Relation &c) { find_plan(c, plan_id, depth + 1, out); });
+        }
     }
 
+    absl::StatusOr<const ast::OutputColumn *> Scope::lookup(std::span<const std::string> parts) const {
+        if (auto s = check_parts(parts); !s.ok()) return s;
+
+        const ast::OutputColumn *found = nullptr;
+        for (const auto &c : cols) {
+            if (!matches(c, parts)) continue;
+            if (found) {
+                return absl::InvalidArgumentError(absl::StrCat("[AMBIGUOUS_REFERENCE] column '", display(parts), "' is ambiguous"));
+            }
+            found = &c;
+        }
+        if (!found) {
+            return absl::InvalidArgumentError(absl::StrCat("[UNRESOLVED_COLUMN] column '", display(parts), "' not found"));
+        }
+        return found;
+    }
+
+    absl::StatusOr<const ast::OutputColumn *> Scope::lookup(std::span<const std::string> parts, const int64_t plan_id) const {
+        if (auto s = check_parts(parts); !s.ok()) return s;
+
+        // 1. Find the nodes with this plan_id below each input (depth 0 = the input itself).
+        std::vector<PlanHit> hits;
+        for (const ast::Relation *in : inputs) find_plan(*in, plan_id, 0, hits);
+        if (hits.empty()) {   // e.g. df1.select(df2.a)
+            return absl::InvalidArgumentError(absl::StrCat(
+                "[CANNOT_RESOLVE_DATAFRAME_COLUMN] column '", display(parts), "' refers to a DataFrame (plan_id ",
+                plan_id, ") that is not an input here"));
+        }
+
+        // 2. Resolve the name against each hit's output, and keep only columns still visible here.
+        //    Checking ColumnId membership in `cols` is equivalent to Spark's per-node path filter,
+        //    because ColumnIds are unique per occurrence of a subtree.
+        struct Candidate {
+            const ast::OutputColumn *col;   // points into `cols`, NOT into output_of()'s temporary
+            int depth;
+        };
+        std::vector<Candidate> cands;
+        for (const auto &[rel, depth] : hits) {
+            for (const auto &c : ast::output_of(*rel)) {
+                if (!matches(c, parts)) continue;
+                auto vis = std::ranges::find(cols, c.id, &ast::OutputColumn::id);
+                if (vis == cols.end()) continue;                                   // projected away on the path
+                if (std::ranges::any_of(cands, [&](const Candidate &x) { return x.col == &*vis; })) continue;
+                cands.push_back({&*vis, depth});
+            }
+        }
+
+        // 3. Node found, but the column isn't visible any more: Spark falls back to name-only resolution
+        //    (e.g. df.select(df.v).sort(df.id)).
+        if (cands.empty()) return lookup(parts);
+
+        // 4. One candidate wins; or a direct match (depth 0) beats all deeper ones. Everything else is ambiguous
+        //    (two at depth 0, or best at depth >= 1 plus another one).
+        std::ranges::sort(cands, {}, &Candidate::depth);
+        if (cands.size() == 1 || (cands[0].depth == 0 && cands[1].depth > 0)) return cands[0].col;
+        return absl::InvalidArgumentError(absl::StrCat(
+            "[AMBIGUOUS_COLUMN_REFERENCE] column '", display(parts), "' is ambiguous; use DataFrame.alias() to qualify it"));
+    }
 
 
     absl::StatusOr<ExprPtr> AstBuilder::build_lit(const sc::Expression_Literal &lit) {
@@ -184,7 +302,10 @@ namespace plume_spark {
             }
             case spark::connect::Expression::kUnresolvedAttribute:
             {
-                auto c = scope.lookup(exp.unresolved_attribute().unparsed_identifier());
+                auto &ua = exp.unresolved_attribute();
+                auto parts = parse_identifier(ua.unparsed_identifier());
+                if (!parts.ok()) return parts.status();
+                auto c = ua.has_plan_id() ? scope.lookup(*parts, ua.plan_id()) : scope.lookup(*parts);
                 if (!c.ok()) return c.status();
                 return expr(Reference{(*c)->id}, (*c)->type, (*c)->nullable);
             }
@@ -388,6 +509,7 @@ namespace plume_spark {
     }
 
     absl::StatusOr<RelPtr> AstBuilder::build_rel(const sc::Relation &rel) {
+        std::optional<int64_t> plan_id = rel.common().has_plan_id() ? std::make_optional(rel.common().plan_id()) : std::nullopt;
         switch (rel.rel_type_case()) {
             case spark::connect::Relation::kRead:
             {
@@ -397,7 +519,7 @@ namespace plume_spark {
                 auto cols = generate_columns(**ds);
                 if (!cols.ok()) return cols.status();
 
-                return std::make_unique<Relation>(Read{.data_source = *ds, .output = *cols});
+                return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
             }
             case spark::connect::Relation::kProject:
             {
@@ -405,8 +527,8 @@ namespace plume_spark {
                 if (!input.ok()) return input.status();
 
                 auto input_cols = output_of(**input);
-
-                const Scope scope{input_cols};
+                const Relation *inputs[] = {input->get()};
+                const Scope scope{.cols = input_cols, .inputs = inputs};
 
                 std::vector<NamedExpr> cols;
                 for (auto &e : rel.project().expressions()) {
@@ -427,7 +549,7 @@ namespace plume_spark {
                                 return absl::UnimplementedError("qualified star");
                             }
                             for (const auto &c : input_cols) {
-                                cols.push_back({c.id, c.name, expr(Reference{c.id}, c.type, c.nullable)});
+                                cols.push_back({c.id, c.name, expr(Reference{c.id}, c.type, c.nullable), c.qualifier});
                             }
                             break;
                         default: {
@@ -436,7 +558,7 @@ namespace plume_spark {
                             if (const auto *ref = std::get_if<Reference>(&(*built_expr)->node)) {
                                 const auto in = column_by_id(input_cols, ref->id);
                                 if (!in.ok()) return in.status();
-                                cols.push_back({in->id, in->name, *std::move(built_expr)});
+                                cols.push_back({in->id, in->name, *std::move(built_expr), in->qualifier});
                             } else {
                                 return absl::UnimplementedError("todo: unnamed projection expressions");
                             }
@@ -445,35 +567,99 @@ namespace plume_spark {
                     }
                 }
 
-                return std::make_unique<Relation>(Project{.input = *std::move(input), .columns = std::move(cols)});
+                return std::make_unique<Relation>(plan_id, Project{.input = *std::move(input), .columns = std::move(cols)});
             }
             case spark::connect::Relation::kFilter: {
                 auto input = build_rel(rel.filter().input());
                 if (!input.ok()) return input.status();
 
                 auto input_cols = output_of(**input);
-
-                auto built_cond = build_expr(rel.filter().condition(), Scope{input_cols});
+                const Relation *inputs[] = {input->get()};
+                auto built_cond = build_expr(rel.filter().condition(), Scope{.cols = input_cols, .inputs = inputs});
                 if (!built_cond.ok()) return built_cond.status();
                 if ((*built_cond)->type != types::DataType::boolean()) {
                     return absl::InvalidArgumentError("type error: filter condition is not a boolean");
                 }
 
-                return std::make_unique<Relation>(Filter{.input = *std::move(input), .condition = *std::move(built_cond)});
+                return std::make_unique<Relation>(plan_id, Filter{.input = *std::move(input), .condition = *std::move(built_cond)});
             }
-            case spark::connect::Relation::kJoin:
-                break;
-            case spark::connect::Relation::kSetOp:
-                break;
+            case spark::connect::Relation::kJoin: {
+                auto &j = rel.join();
+
+                if (j.has_join_data_type()) return absl::UnimplementedError("joinWith (join_data_type) is not supported");
+
+                auto left = build_rel(j.left());
+                if (!left.ok()) return left.status();
+                auto right = build_rel(j.right());
+                if (!right.ok()) return right.status();
+
+                JoinType join_type = JoinType::Inner;
+                switch (j.join_type()) {
+                    case spark::connect::Join_JoinType_JOIN_TYPE_INNER:
+                        join_type = JoinType::Inner;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_FULL_OUTER:
+                        join_type = JoinType::FullOuter;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_LEFT_OUTER:
+                        join_type = JoinType::LeftOuter;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_RIGHT_OUTER:
+                        join_type = JoinType::RightOuter;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_LEFT_ANTI:
+                        join_type = JoinType::LeftAnti;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_LEFT_SEMI:
+                        join_type = JoinType::LeftSemi;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_CROSS:
+                        join_type = JoinType::Cross;
+                        break;
+                    case spark::connect::Join_JoinType_JOIN_TYPE_UNSPECIFIED:
+                        return absl::InvalidArgumentError("join type not specified");
+                    default:
+                        return absl::UnimplementedError("unsupported join type");
+                }
+
+                if (!j.has_join_condition()) {
+                    if (j.using_columns_size() > 0) return absl::UnimplementedError("join with using columns"); // todo: support using columns
+                    return absl::UnimplementedError("joins without join condition (cross join)");
+                }
+
+                auto input_cols = output_of(**left);
+                auto right_cols = output_of(**right);
+                input_cols.insert(input_cols.end(), std::make_move_iterator(right_cols.begin()), std::make_move_iterator(right_cols.end()));
+                const Relation *inputs[] = {left->get(), right->get()};
+
+                auto condition = build_expr(j.join_condition(), Scope{.cols = input_cols, .inputs = inputs});
+                if (!condition.ok()) return condition.status();
+
+                if ((*condition)->type.id() != types::TypeId::Boolean) {
+                    return absl::InvalidArgumentError("type error: join condition is not a boolean");
+                }
+
+                return std::make_unique<Relation>(plan_id, Join{*std::move(left), *std::move(right), join_type, *std::move(condition)});
+            }
+            case spark::connect::Relation::kSubqueryAlias: {
+                auto &sa = rel.subquery_alias();
+                if (sa.qualifier_size() > 0) {
+                    return absl::UnimplementedError("SubqueryAlias with a multi-part qualifier");
+                }
+                auto input = build_rel(sa.input());
+                if (!input.ok()) return input.status();
+                return std::make_unique<Relation>(plan_id, SubqueryAlias{.input = *std::move(input), .alias = sa.alias()});
+            }
             case spark::connect::Relation::kSort: {
                 auto input = build_rel(rel.sort().input());
                 if (!input.ok()) return input.status();
 
                 auto input_cols = output_of(**input);
+                const Relation *inputs[] = {input->get()};
 
                 std::vector<SortKey> sort_keys;
                 for (const auto &s : rel.sort().order()) {
-                    auto expr = build_expr(s.child(), Scope{input_cols});
+                    auto expr = build_expr(s.child(), Scope{.cols = input_cols, .inputs = inputs});
                     if (!expr.ok()) return expr.status();
 
                     auto get_dir = [](const sc::Expression_SortOrder_SortDirection d) -> absl::StatusOr<SortDir> {
@@ -512,7 +698,7 @@ namespace plume_spark {
 
                     sort_keys.emplace_back(*std::move(expr), *dir, *null_order);
                 }
-                return std::make_unique<Relation>(Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
+                return std::make_unique<Relation>(plan_id, Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
             }
             case spark::connect::Relation::kLimit: {
                 auto input = build_rel(rel.limit().input());
@@ -522,14 +708,15 @@ namespace plume_spark {
                     return absl::InvalidArgumentError("Limit must be positive");
                 }
                 uint64_t limit = lim;
-                return std::make_unique<Relation>(Limit{.input = *std::move(input), .limit = limit});
+                return std::make_unique<Relation>(plan_id, Limit{.input = *std::move(input), .limit = limit});
             }
             case spark::connect::Relation::kAggregate: {
                 auto input = build_rel(rel.aggregate().input());
                 if (!input.ok()) return input.status();
 
                 auto input_cols = output_of(**input);
-                Scope scope{input_cols};
+                const Relation *inputs[] = {input->get()};
+                Scope scope{.cols = input_cols, .inputs = inputs};
 
                 std::vector<NamedExpr> keys;
                 std::vector<AggCall> aggs;
@@ -541,19 +728,16 @@ namespace plume_spark {
                 }
 
                 for (const auto &ge : rel.aggregate().grouping_expressions()) {
-                    if (ge.expr_type_case() != sc::Expression::kUnresolvedAttribute) {
-                        return absl::UnimplementedError("grouping expressions other than column names are not implemented");
-                    }
-                    auto col = scope.lookup(ge.unresolved_attribute().unparsed_identifier());
+                    auto key = build_expr(ge, scope);
+                    if (!key.ok()) return key.status();
+                    const auto *ref = std::get_if<Reference>(&(*key)->node);
+                    if (!ref) return absl::UnimplementedError("grouping expressions other than column references are not implemented");
+                    auto col = column_by_id(input_cols, ref->id);
                     if (!col.ok()) return col.status();
-                    keys.push_back(NamedExpr {
-                        .id = (*col)->id,
-                        .name = (*col)->name,
-                        .expr = expr(Reference { .id = (*col)->id }, (*col)->type, (*col)->nullable),
-                    });
+                    keys.push_back(NamedExpr{.id = col->id, .name = col->name, .expr = *std::move(key), .qualifier = col->qualifier});
                 }
 
-                return std::make_unique<Relation>(Aggregate{*std::move(input), std::move(keys), std::move(aggs)});
+                return std::make_unique<Relation>(plan_id, Aggregate{*std::move(input), std::move(keys), std::move(aggs)});
             }
             case spark::connect::Relation::kShowString:
                 break;
