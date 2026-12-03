@@ -16,6 +16,7 @@ add_library(plume_spark_core
         src/catalog/parquet.cpp
         src/catalog/csv.cpp
         src/catalog/data_source.cpp
+        src/types/coercion.cpp
 )
 add_library(plume_spark::core ALIAS plume_spark_core)
 

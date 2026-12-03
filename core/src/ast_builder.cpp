@@ -5,6 +5,7 @@
 #include "plume_spark/catalog/parquet.hpp"
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
+#include "plume_spark/types/coercion.hpp"
 
 namespace plume_spark {
     namespace sc = ::spark::connect;
@@ -277,20 +278,27 @@ namespace plume_spark {
         return absl::InternalError(absl::StrCat("literal '", lit_case_name(lit), "' not implemented"));
     }
 
-    static bool is_ref(const Expression &e) {
-        return std::holds_alternative<Reference>(e.node);
-    }
-
     static ExprPtr cast_to(ExprPtr e, const types::DataType &target) {
         if (e->type == target) return e;
+        // an untyped NULL literal just takes the target type
+        if (const auto *lit = std::get_if<Literal>(&e->node); lit != nullptr && lit->is_null()) {
+            return expr(Literal{Value{}}, target, true);
+        }
         const bool nullable = e->nullable;
         return expr(Cast{std::move(e)}, target, nullable);
     }
 
-    static void coerce_to_reference(ExprPtr &lhs, ExprPtr &rhs) {
-        const bool l = is_ref(*lhs), r = is_ref(*rhs);
-        if (l && !r) rhs = cast_to(std::move(rhs), lhs->type);
-        else if (r && !l) lhs = cast_to(std::move(lhs), rhs->type);
+    // Casts all of `exprs` to their wider type (see types::wider_type) and returns it.
+    static absl::StatusOr<types::DataType> coerce_to_common(std::span<ExprPtr *const> exprs, std::string_view what) {
+        std::vector<types::DataType> ts;
+        ts.reserve(exprs.size());
+        for (const ExprPtr *e : exprs) ts.push_back((*e)->type);
+        auto common = types::wider_type(ts);
+        if (!common.has_value()) {
+            return absl::InvalidArgumentError(absl::StrCat("type error: ", what, " has no common type for its operands"));
+        }
+        for (ExprPtr *e : exprs) *e = cast_to(std::move(*e), *common);
+        return *common;
     }
 
     absl::StatusOr<ExprPtr> AstBuilder::build_expr(const sc::Expression &exp, const Scope &scope) {
@@ -315,6 +323,23 @@ namespace plume_spark {
                 auto &uf = exp.unresolved_function();
                 auto &name = uf.function_name();
                 auto n_args = uf.arguments_size();
+                if (name == "coalesce") {
+                    if (n_args == 0) return absl::InvalidArgumentError("coalesce requires at least one argument");
+                    std::vector<ExprPtr> args;
+                    args.reserve(n_args);
+                    for (const auto &a : uf.arguments()) {
+                        auto built = build_expr(a, scope);
+                        if (!built.ok()) return built.status();
+                        args.push_back(*std::move(built));
+                    }
+                    std::vector<ExprPtr *> arg_ptrs;
+                    arg_ptrs.reserve(args.size());
+                    for (auto &a : args) arg_ptrs.push_back(&a);
+                    auto rt = coerce_to_common(arg_ptrs, "coalesce");
+                    if (!rt.ok()) return rt.status();
+                    const bool nullable = std::ranges::all_of(args, [](const ExprPtr &a) { return a->nullable; });
+                    return expr(Coalesce{std::move(args)}, *rt, nullable);
+                }
                 if (n_args == 1) {
                     // unary
                     auto expr = build_expr(uf.arguments(0), scope);
@@ -366,11 +391,9 @@ namespace plume_spark {
                         return absl::UnimplementedError(absl::StrCat("binop '", name, "' not implemented"));
                     }
 
-                    spdlog::warn("todo: binops: naive casts, typecheck instead");
-
-                    coerce_to_reference(lhs, rhs);
-                    if (lhs->type != rhs->type) {
-                        return absl::InvalidArgumentError("type error: operand types differ");
+                    ExprPtr *const operands[] = {&lhs, &rhs};
+                    if (auto common = coerce_to_common(operands, absl::StrCat("'", name, "'")); !common.ok()) {
+                        return common.status();
                     }
                     const bool nullable = lhs->nullable || rhs->nullable;
 
@@ -508,6 +531,112 @@ namespace plume_spark {
         return absl::NotFoundError("column not found");
     }
 
+    // Spark's USING join: an equi-join on the named columns, followed by a projection that outputs each
+    // using column once, then the remaining left columns, then the remaining right columns.
+    absl::StatusOr<RelPtr> AstBuilder::build_using_join(RelPtr left, RelPtr right, const JoinType type,
+            const google::protobuf::RepeatedPtrField<std::string> &using_columns, const std::optional<int64_t> plan_id) {
+        if (type == JoinType::Cross) {
+            return absl::InvalidArgumentError("cross join cannot have using columns");
+        }
+
+        const auto left_cols = output_of(*left);
+        const auto right_cols = output_of(*right);
+
+        // Like Spark, take the first column with a matching name on each side.
+        auto find_col = [](const std::vector<OutputColumn> &cols, const std::string &name,
+                           const char *side) -> absl::StatusOr<const OutputColumn *> {
+            for (const auto &c : cols) {
+                if (absl::EqualsIgnoreCase(c.name, name)) return &c;
+            }
+            return absl::InvalidArgumentError(absl::StrCat(
+                "[UNRESOLVED_USING_COLUMN_FOR_JOIN] USING column '", name, "' cannot be resolved on the ", side, " side of the join"));
+        };
+
+        struct KeyPair {
+            const OutputColumn *l;
+            const OutputColumn *r;
+        };
+        std::vector<KeyPair> keys;
+        ExprPtr condition;
+        for (const auto &name : using_columns) {
+            auto l = find_col(left_cols, name, "left");
+            if (!l.ok()) return l.status();
+            auto r = find_col(right_cols, name, "right");
+            if (!r.ok()) return r.status();
+            if (std::ranges::any_of(keys, [&](const KeyPair &k) { return k.l == *l; })) continue; // listed twice
+            // compare both keys as their wider type
+            ExprPtr lhs = expr(Reference{(*l)->id}, (*l)->type, (*l)->nullable);
+            ExprPtr rhs = expr(Reference{(*r)->id}, (*r)->type, (*r)->nullable);
+            ExprPtr *const operands[] = {&lhs, &rhs};
+            if (auto common = coerce_to_common(operands, absl::StrCat("USING column '", name, "'")); !common.ok()) {
+                return common.status();
+            }
+            const bool eq_nullable = lhs->nullable || rhs->nullable;
+            auto eq = expr(Binary{BinOp::Eq, std::move(lhs), std::move(rhs)}, types::DataType::boolean(), eq_nullable);
+            if (condition) {
+                const bool nullable = condition->nullable || eq->nullable;
+                condition = expr(Binary{BinOp::And, std::move(condition), std::move(eq)}, types::DataType::boolean(), nullable);
+            } else {
+                condition = std::move(eq);
+            }
+            keys.push_back({*l, *r});
+        }
+
+        auto join = std::make_unique<Relation>(std::nullopt, Join{std::move(left), std::move(right), type, std::move(condition)});
+        // the join's output carries the outer-join nullability
+        const auto join_cols = output_of(*join);
+
+        std::vector<NamedExpr> cols;
+        auto pass_through = [&](ColumnId id) -> absl::Status {
+            auto c = column_by_id(join_cols, id);
+            if (!c.ok()) return c.status();
+            cols.push_back({c->id, c->name, expr(Reference{c->id}, c->type, c->nullable), c->qualifier});
+            return absl::OkStatus();
+        };
+        auto is_key = [&](ColumnId id) {
+            return std::ranges::any_of(keys, [&](const KeyPair &k) { return k.l->id == id || k.r->id == id; });
+        };
+
+        for (const auto &k : keys) {
+            absl::Status s;
+            switch (type) {
+                case JoinType::RightOuter:
+                    s = pass_through(k.r->id);
+                    break;
+                case JoinType::FullOuter: {
+                    // like Spark: coalesce(l, r) of the wider type; the other join types keep the side's own type
+                    ExprPtr l = expr(Reference{k.l->id}, k.l->type, true);
+                    ExprPtr r = expr(Reference{k.r->id}, k.r->type, true);
+                    ExprPtr *const operands[] = {&l, &r};
+                    auto common = coerce_to_common(operands, "coalesce");
+                    if (!common.ok()) return common.status();
+                    std::vector<ExprPtr> args;
+                    args.push_back(std::move(l));
+                    args.push_back(std::move(r));
+                    const bool nullable = k.l->nullable && k.r->nullable;
+                    cols.push_back({fresh_id(), k.l->name, expr(Coalesce{std::move(args)}, *common, nullable), ""});
+                    break;
+                }
+                default: // inner, left outer, semi, anti
+                    s = pass_through(k.l->id);
+                    break;
+            }
+            if (!s.ok()) return s;
+        }
+        for (const auto &c : left_cols) {
+            if (is_key(c.id)) continue;
+            if (auto s = pass_through(c.id); !s.ok()) return s;
+        }
+        if (type != JoinType::LeftSemi && type != JoinType::LeftAnti) {
+            for (const auto &c : right_cols) {
+                if (is_key(c.id)) continue;
+                if (auto s = pass_through(c.id); !s.ok()) return s;
+            }
+        }
+
+        return std::make_unique<Relation>(plan_id, Project{.input = std::move(join), .columns = std::move(cols)});
+    }
+
     absl::StatusOr<RelPtr> AstBuilder::build_rel(const sc::Relation &rel) {
         std::optional<int64_t> plan_id = rel.common().has_plan_id() ? std::make_optional(rel.common().plan_id()) : std::nullopt;
         switch (rel.rel_type_case()) {
@@ -622,8 +751,13 @@ namespace plume_spark {
                         return absl::UnimplementedError("unsupported join type");
                 }
 
+                if (j.using_columns_size() > 0) {
+                    if (j.has_join_condition()) {
+                        return absl::InvalidArgumentError("join cannot have both a condition and using columns");
+                    }
+                    return build_using_join(*std::move(left), *std::move(right), join_type, j.using_columns(), plan_id);
+                }
                 if (!j.has_join_condition()) {
-                    if (j.using_columns_size() > 0) return absl::UnimplementedError("join with using columns"); // todo: support using columns
                     return absl::UnimplementedError("joins without join condition (cross join)");
                 }
 

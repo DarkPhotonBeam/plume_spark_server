@@ -28,6 +28,10 @@ namespace plume_spark {
     private:
         absl::StatusOr<ast::RelPtr> build_rel(const ::spark::connect::Relation &rel);
 
+        absl::StatusOr<ast::RelPtr> build_using_join(ast::RelPtr left, ast::RelPtr right, ast::JoinType type,
+                                                     const google::protobuf::RepeatedPtrField<std::string> &using_columns,
+                                                     std::optional<int64_t> plan_id);
+
         absl::StatusOr<ast::ExprPtr> build_expr(const ::spark::connect::Expression &exp, const Scope &scope);
         static absl::StatusOr<ast::ExprPtr> build_lit(const ::spark::connect::Expression_Literal &lit);
 
