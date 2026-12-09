@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <string_view>
+#include <type_traits>
 
+#include <absl/strings/match.h>
+#include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 #include <spdlog/spdlog.h>
 
@@ -18,10 +22,84 @@
 namespace plume_spark {
     namespace sc = ::spark::connect;
 
-    plume::parser::ConverterConfig make_converter_config() {
-        plume::parser::ConverterConfig cfg{};
-        cfg.filter_pushdown = true;
-        cfg.projection_pushdown = true;
+    namespace {
+        using plume::parser::ConverterConfig;
+
+        bool parse_value(std::string_view s, bool &out) {
+            if (!absl::EqualsIgnoreCase(s, "true") && !absl::EqualsIgnoreCase(s, "false")) return false;
+            out = absl::EqualsIgnoreCase(s, "true");
+            return true;
+        }
+        bool parse_value(std::string_view s, uint32_t &out) { return absl::SimpleAtoi(s, &out); }
+        bool parse_value(std::string_view s, uint64_t &out) { return absl::SimpleAtoi(s, &out); }
+        bool parse_value(std::string_view s, double &out) { return absl::SimpleAtod(s, &out); }
+
+        template <typename T> constexpr std::string_view type_name() {
+            if constexpr (std::is_same_v<T, bool>) return "a boolean";
+            else if constexpr (std::is_same_v<T, double>) return "a number";
+            else return "a non-negative integer";
+        }
+
+        template <typename T> absl::Status parse_into(std::string_view key, std::string_view value, T &out) {
+            if (!parse_value(value, out))
+                return absl::InvalidArgumentError(
+                    absl::StrCat("invalid value '", value, "' for ", key, ": expected ", type_name<T>()));
+            return absl::OkStatus();
+        }
+
+        struct ConfigOption {
+            std::string_view key;
+            absl::Status (*apply)(std::string_view key, std::string_view value, CompileConfig &cfg);
+        };
+
+        template <auto Field> absl::Status apply_converter(std::string_view key, std::string_view value,
+                                                            CompileConfig &cfg) {
+            return parse_into(key, value, cfg.converter.*Field);
+        }
+
+        absl::Status apply_fetcher_threads(std::string_view key, std::string_view value, CompileConfig &cfg) {
+            uint64_t n = 0;
+            if (auto st = parse_into(key, value, n); !st.ok()) return st;
+            if (n == 0) return absl::InvalidArgumentError(absl::StrCat(key, " must be at least 1"));
+            cfg.fetcher_threads = n;
+            return absl::OkStatus();
+        }
+
+        // converter key names match plume's benchmark runner config (third_party/plume/benchmarks/runner/src/config.cpp)
+        constexpr ConfigOption kConfigOptions[] = {
+            {"plume.fetcherThreads", apply_fetcher_threads},
+            {"plume.converter.preAggregate", apply_converter<&ConverterConfig::early_aggregation>},
+            {"plume.converter.projectionPushdown", apply_converter<&ConverterConfig::projection_pushdown>},
+            {"plume.converter.filterPushdown", apply_converter<&ConverterConfig::filter_pushdown>},
+            {"plume.converter.optimizeRemoteFetching", apply_converter<&ConverterConfig::optimize_remote_fetching>},
+            {"plume.converter.dynamicFilter", apply_converter<&ConverterConfig::dynamic_filter>},
+            {"plume.converter.maxSplits", apply_converter<&ConverterConfig::max_splits>},
+            {"plume.converter.targetRowsPerSplit", apply_converter<&ConverterConfig::target_rows_per_split>},
+            {"plume.converter.maxRegionSize", apply_converter<&ConverterConfig::max_region_bytes>},
+            {"plume.converter.coalesceDistance", apply_converter<&ConverterConfig::coalesce_distance>},
+            {"plume.converter.dynamicFilterMaxMatchFraction",
+             apply_converter<&ConverterConfig::dynamic_filter_max_match_fraction>},
+            {"plume.converter.dynamicFilterSelectivityThreshold",
+             apply_converter<&ConverterConfig::dynamic_filter_selectivity_threshold>},
+            {"plume.converter.dynamicFilterMaxRowgroupCoverage",
+             apply_converter<&ConverterConfig::dynamic_filter_max_rowgroup_coverage>},
+            {"plume.converter.dynamicFilterMaxValues", apply_converter<&ConverterConfig::dynamic_filter_max_values>},
+            {"plume.converter.dynamicFilterBloomBitsPerKey",
+             apply_converter<&ConverterConfig::dynamic_filter_bloom_bits_per_key>},
+            {"plume.converter.dynamicFilterMaxBloomBytes",
+             apply_converter<&ConverterConfig::dynamic_filter_max_bloom_bytes>},
+            {"plume.converter.dynamicFilterMaxChainDepth",
+             apply_converter<&ConverterConfig::dynamic_filter_max_chain_depth>},
+        };
+    } // namespace
+
+    absl::StatusOr<CompileConfig> make_compile_config(const Session &sess) {
+        CompileConfig cfg{};
+        for (const auto &opt : kConfigOptions) {
+            const auto value = sess.get_config(opt.key);
+            if (!value) continue;
+            if (auto st = opt.apply(opt.key, *value, cfg); !st.ok()) return st;
+        }
         return cfg;
     }
 
@@ -45,8 +123,9 @@ namespace plume_spark {
     }
 
     absl::StatusOr<Compiled> compile(const sc::Relation &root, const bool physical,
+                                     const CompileConfig &cfg,
                                      const std::optional<uint64_t> limit) {
-        AstBuilder ast_builder;
+        AstBuilder ast_builder(cfg.fetcher_threads);
         auto ast = ast_builder.build(root);
         if (!ast.ok()) {
             spdlog::error("building ast failed: {}", ast.status().ToString());
@@ -58,9 +137,8 @@ namespace plume_spark {
         }
         out.analyzed = ast::format_relation(*out.ast);
 
-        const auto cfg = make_converter_config();
-        auto optimized = optimizer::optimize(std::move(out.ast), {.filter_pushdown = cfg.filter_pushdown,
-                                                                  .projection_pushdown = cfg.projection_pushdown});
+        auto optimized = optimizer::optimize(std::move(out.ast), {.filter_pushdown = cfg.converter.filter_pushdown,
+                                                                  .projection_pushdown = cfg.converter.projection_pushdown});
         if (!optimized.ok()) {
             spdlog::error("optimizing ast failed: {}", optimized.status().ToString());
             return optimized.status();
@@ -68,7 +146,7 @@ namespace plume_spark {
         out.ast = *std::move(optimized);
         if (!physical) return out;
 
-        parser::PlumeBuilder builder(*out.ast, cfg);
+        parser::PlumeBuilder builder(*out.ast, cfg.converter);
         auto plan = builder.convert();
         if (!plan.ok()) {
             spdlog::error("Building plume physical plan failed: {}", plan.status().ToString());
@@ -101,7 +179,7 @@ namespace plume_spark {
     }
 
     absl::StatusOr<CompiledSql> compile_sql(duckdb::Connection &con, const std::string &query,
-                                            const std::string &name,
+                                            const std::string &name, const CompileConfig &cfg,
                                             const std::optional<uint64_t> limit) {
         const std::string q = limit ? absl::StrCat("SELECT * FROM (", query, ") LIMIT ", *limit) : query;
         CompiledSql out;
@@ -110,7 +188,7 @@ namespace plume_spark {
         auto registry = duckdb::make_shared_ptr<plume::catalog::PlumeRemoteInfo>();
         registry->catalog = out.catalog;
         plume::catalog::RegisterPlumeRemote(con, std::move(registry));
-        auto cc = plume::parser::CompileQuery(con, *out.catalog, q, name, make_converter_config());
+        auto cc = plume::parser::CompileQuery(con, *out.catalog, q, name, cfg.converter, cfg.fetcher_threads);
         if (cc.is_error()) return absl::InvalidArgumentError(absl::StrCat("compiling SQL failed: ", cc.error_msg()));
         out.plan = std::move(cc).unwrap().plan;
         spdlog::debug("plume physical plan (SQL):\n{}", out.plan->ToString());

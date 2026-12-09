@@ -14,6 +14,8 @@ namespace arrow { class Table; }
 namespace duckdb { class Connection; }
 
 namespace plume_spark::catalog {
+    // Threads plume's resolver fetches file metadata (footers, sizes) with; plume's CompileQuery default.
+    inline constexpr size_t kDefaultFetcherThreads = 10;
     // The format the data is stored in. Where it lives (remote URLs vs. server-local files/inline data)
     // is told by DataSource::is_local().
     enum class Format { Parquet, Csv, LocalRelation };
@@ -55,8 +57,10 @@ namespace plume_spark::catalog {
         DataSource(Key, Format f, Schema s, std::shared_ptr<plume::catalog::DataSource> p, std::optional<LocalPayload> local = {})
             : format_(f), schema_(std::move(s)), plume_src_(std::move(p)), local_(std::move(local)) {}
 
-        static absl::StatusOr<std::shared_ptr<const DataSource>> parquet(std::vector<std::string> paths);
-        static absl::StatusOr<std::shared_ptr<const DataSource>> csv(std::vector<std::string> paths, const CsvOptions &options);
+        static absl::StatusOr<std::shared_ptr<const DataSource>> parquet(std::vector<std::string> paths,
+                                                                         size_t fetcher_threads = kDefaultFetcherThreads);
+        static absl::StatusOr<std::shared_ptr<const DataSource>> csv(std::vector<std::string> paths, const CsvOptions &options,
+                                                                     size_t fetcher_threads = kDefaultFetcherThreads);
         // Spark Connect LocalRelation: data sent inline by the client
         static absl::StatusOr<std::shared_ptr<const DataSource>> local_relation(std::shared_ptr<arrow::Table> table);
 
@@ -84,7 +88,7 @@ namespace plume_spark::catalog {
 
     // Resolves a plume source (schema, sizes, cardinalities) through plume's resolver; works for both
     // remote URLs and local paths.
-    absl::Status resolve_plume_source(plume::catalog::DataSource &src, size_t threads = 8);
+    absl::Status resolve_plume_source(plume::catalog::DataSource &src, size_t threads = kDefaultFetcherThreads);
 
     // Whether the read's paths are server-local (vs. remote URLs); mixing both in one read is rejected.
     // Normalizes local paths in place: strips a file:// prefix and expands a leading ~/ against $HOME.

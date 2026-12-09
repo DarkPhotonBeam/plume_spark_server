@@ -6,7 +6,8 @@
 namespace plume_spark::catalog {
     namespace pc = plume::catalog;
 
-    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::csv(std::vector<std::string> paths, const CsvOptions &options) {
+    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::csv(std::vector<std::string> paths, const CsvOptions &options,
+                                                                  const size_t fetcher_threads) {
         auto local = paths_are_local(paths);
         if (!local.ok()) return local.status();
 
@@ -23,7 +24,7 @@ namespace plume_spark::catalog {
 
         auto src = std::static_pointer_cast<pc::RemoteCSVDataSource>(
             pc::CreateRemoteCSVSource(unique_source_name("csv"), paths, plume_opts));
-        if (auto st = resolve_plume_source(*src); !st.ok()) return st;
+        if (auto st = resolve_plume_source(*src, fetcher_threads); !st.ok()) return st;
 
         // Turn plume's sniffed schema into the one Spark would report. Resolve() skips sources whose schema
         // is already set, so the schema can only be adjusted after resolving (keeping file sizes and cardinality).

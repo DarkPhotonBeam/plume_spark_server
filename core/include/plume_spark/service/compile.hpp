@@ -14,9 +14,18 @@
 #include "plume/parser/converter.hpp"
 #include "plume/parser/physical_plan.hpp"
 #include "plume_spark/ast/relation.hpp"
+#include "plume_spark/catalog/data_source.hpp"
+#include "plume_spark/session.hpp"
 
 namespace plume_spark {
-    plume::parser::ConverterConfig make_converter_config();
+    // Settings for compiling a plan with plume, read from the session's config.
+    struct CompileConfig {
+        plume::parser::ConverterConfig converter;                // plume.converter.*
+        size_t fetcher_threads = catalog::kDefaultFetcherThreads; // plume.fetcherThreads
+    };
+
+    // Unset keys keep plume's defaults. A value that doesn't parse as the key's type is an InvalidArgument error.
+    absl::StatusOr<CompileConfig> make_compile_config(const Session &sess);
 
     // Loads the data of every local source (local files, LocalRelation) in the plan into `con`, where plume's
     // LOCAL_TABLE sources read it from when the composition is built. A source read twice is loaded once.
@@ -32,6 +41,7 @@ namespace plume_spark {
     // to a plume physical plan (shared by ExecutePlan and AnalyzePlan).
     // `limit` puts a Limit on top of the resolved plan (used by show(), which needs only the first rows).
     absl::StatusOr<Compiled> compile(const ::spark::connect::Relation &root, bool physical,
+                                     const CompileConfig &cfg,
                                      std::optional<uint64_t> limit = std::nullopt);
 
     struct CompiledSql {
@@ -45,6 +55,6 @@ namespace plume_spark {
 
     // Compiles a SQL query (DuckDB dialect) with plume; `limit` caps the rows (used by show()).
     absl::StatusOr<CompiledSql> compile_sql(duckdb::Connection &con, const std::string &query,
-                                            const std::string &name,
+                                            const std::string &name, const CompileConfig &cfg,
                                             std::optional<uint64_t> limit = std::nullopt);
 } // namespace plume_spark

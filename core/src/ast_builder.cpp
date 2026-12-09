@@ -504,7 +504,8 @@ namespace plume_spark {
         return build_rel(root);
     }
 
-    static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_data_source(const sc::Read_DataSource &ds) {
+    static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_data_source(const sc::Read_DataSource &ds,
+                                                                                     const size_t fetcher_threads) {
         // like Spark with the default spark.sql.sources.default
         const std::string format = ds.has_format() ? absl::AsciiStrToLower(ds.format()) : "parquet";
         if (ds.has_schema() && !ds.schema().empty()) {
@@ -519,12 +520,12 @@ namespace plume_spark {
                     return absl::UnimplementedError(absl::StrCat("parquet option '", key, "' is not supported"));
                 }
             }
-            return catalog::DataSource::parquet(std::move(paths));
+            return catalog::DataSource::parquet(std::move(paths), fetcher_threads);
         }
         if (format == "csv") {
             auto opts = catalog::CsvOptions::from_spark(options);
             if (!opts.ok()) return opts.status();
-            return catalog::DataSource::csv(std::move(paths), *opts);
+            return catalog::DataSource::csv(std::move(paths), *opts, fetcher_threads);
         }
         return absl::UnimplementedError("the data source format " + format + " is not supported");
     }
@@ -673,7 +674,7 @@ namespace plume_spark {
         switch (rel.rel_type_case()) {
             case spark::connect::Relation::kRead:
             {
-                auto ds = get_data_source(rel.read().data_source());
+                auto ds = get_data_source(rel.read().data_source(), fetcher_threads_);
                 if (!ds.ok()) return ds.status();
 
                 auto cols = generate_columns(**ds);

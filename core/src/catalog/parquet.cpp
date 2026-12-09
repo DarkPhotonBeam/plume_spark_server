@@ -95,13 +95,14 @@ namespace plume_spark::catalog {
         return ResolvedParquet{*std::move(src), *std::move(schema)};
     }
 
-    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::parquet(std::vector<std::string> paths) {
+    absl::StatusOr<std::shared_ptr<const DataSource>> DataSource::parquet(std::vector<std::string> paths,
+                                                                      const size_t fetcher_threads) {
         auto local = paths_are_local(paths);
         if (!local.ok()) return local.status();
 
         auto src = std::static_pointer_cast<pc::RemoteParquetDataSource>(
             pc::CreateRemoteParquetSource(unique_source_name("pq"), paths));
-        if (auto st = resolve_plume_source(*src); !st.ok()) return st;
+        if (auto st = resolve_plume_source(*src, fetcher_threads); !st.ok()) return st;
 
         auto arr_schema = arrow_schema_from_footer(src->footer_bytes.at(0), /*check_codecs=*/!*local);
         if (!arr_schema.ok()) return arr_schema.status();

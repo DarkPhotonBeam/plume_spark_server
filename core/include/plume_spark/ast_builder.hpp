@@ -23,6 +23,10 @@ namespace plume_spark {
 
     class AstBuilder {
     public:
+        // `fetcher_threads`: threads plume's resolver reads file metadata of read sources with
+        explicit AstBuilder(const size_t fetcher_threads = catalog::kDefaultFetcherThreads)
+            : fetcher_threads_(fetcher_threads) {}
+
         [[nodiscard]] absl::StatusOr<ast::RelPtr> build(const ::spark::connect::Relation &root);
 
     private:
@@ -44,5 +48,6 @@ namespace plume_spark {
         }
 
         uint64_t next_id_ = 0;
+        size_t fetcher_threads_;
     };
 }

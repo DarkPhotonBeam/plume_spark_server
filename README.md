@@ -36,6 +36,33 @@ orders
 
 Currently only a subset of the Spark Connect DataFrame API is supported and SQL strings are not supported.
 
+## Configuration
+
+Set with `spark.conf.set(key, value)`; settings are per session.
+
+| Key | Default | Description |
+|---|---|---|
+| `plume.dandelionUrl` | `http://localhost:8080` | Dandelion instance queries run on. |
+| `plume.fetcherThreads` | `10` | Threads used to fetch file metadata (footers, sizes) when resolving read sources. |
+| `plume.converter.projectionPushdown` | `true` | Read only the columns a query needs. |
+| `plume.converter.filterPushdown` | `true` | Push filters into the reader so row groups can be pruned by statistics. |
+| `plume.converter.preAggregate` | `true` | Two-phase aggregation: a partial aggregate in the producing stage, then a final one. |
+| `plume.converter.optimizeRemoteFetching` | `true` | Optimize how remote data is fetched. |
+| `plume.converter.maxSplits` | `1` | Upper limit on the number of output splits. |
+| `plume.converter.targetRowsPerSplit` | `1048576` | Rows each split should ideally get. |
+| `plume.converter.maxRegionSize` | `0` | Upper limit on the input bytes of a source region (0 = unlimited); overrides `maxSplits`. |
+| `plume.converter.coalesceDistance` | `1024` | Largest gap (bytes) between requests that are merged into one. |
+| `plume.converter.dynamicFilter` | `true` | Attach runtime dynamic filters to joins. |
+| `plume.converter.dynamicFilterMaxMatchFraction` | `0.5` | Attach a dynamic filter only if it's estimated to keep at most this fraction of probe rows. |
+| `plume.converter.dynamicFilterSelectivityThreshold` | `0.2` | Otherwise, only if the build side is at most this fraction of the probe side. |
+| `plume.converter.dynamicFilterMaxRowgroupCoverage` | `0.5` | Wait for the filter to prune row groups before fetching only if a row group spans at most this fraction of the key range on average. |
+| `plume.converter.dynamicFilterMaxValues` | `256` | Most exact distinct build keys a dynamic filter carries (0 = none). |
+| `plume.converter.dynamicFilterBloomBitsPerKey` | `10` | Bloom filter bits per build row (0 = no Bloom filter). |
+| `plume.converter.dynamicFilterMaxBloomBytes` | `4194304` | Upper limit on a Bloom filter's size. |
+| `plume.converter.dynamicFilterMaxChainDepth` | `2` | Longest chain of dynamic filters feeding each other. |
+
+Booleans are `true`/`false` (any case). An invalid value makes queries fail with an error naming the key.
+
 
 
 ## Building

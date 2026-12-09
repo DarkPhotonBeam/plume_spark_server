@@ -160,7 +160,10 @@ namespace plume_spark {
                 if (!query.ok()) return util::to_grpc(query.status());
                 duckdb::DuckDB db(nullptr);
                 duckdb::Connection con(db);
-                if (auto c = compile_sql(con, *query, op_id); !c.ok()) return util::to_grpc(c.status());
+                auto compile_config = make_compile_config(sess);
+                if (!compile_config.ok()) return util::to_grpc(compile_config.status());
+                if (auto c = compile_sql(con, *query, op_id, *compile_config); !c.ok())
+                    return util::to_grpc(c.status());
             }
             auto res = make_response();
             *res.mutable_sql_command_result()->mutable_relation() = std::move(rel);
@@ -189,20 +192,21 @@ namespace plume_spark {
         duckdb::DuckDB db(nullptr);
         duckdb::Connection con(db);
 
-        const plume::parser::ConverterConfig converter_config = make_converter_config();
+        auto compile_config = make_compile_config(sess);
+        if (!compile_config.ok()) return util::to_grpc(compile_config.status());
 
         if (root.has_sql()) {
             // DataFrame from spark.sql()
             auto query = sql_query(root.sql());
             if (!query.ok()) return util::to_grpc(query.status());
-            auto compiled = compile_sql(con, *query, op_id, limit);
+            auto compiled = compile_sql(con, *query, op_id, *compile_config, limit);
             if (!compiled.ok()) return util::to_grpc(compiled.status());
             sql_catalog = std::move(compiled->catalog);
             physical_plan = std::move(compiled->plan);
             out_cols = std::move(compiled->cols);
         } else {
             // DataFrame API
-            auto compiled = compile(root, /*physical=*/true, limit);
+            auto compiled = compile(root, /*physical=*/true, *compile_config, limit);
             if (!compiled.ok()) return util::to_grpc(compiled.status());
             auto &ast = compiled->ast;
             if (auto st = register_local_tables(con, *ast); !st.ok()) return util::to_grpc(st);
@@ -210,6 +214,6 @@ namespace plume_spark {
             out_cols = ast::output_of(*ast);
         }
 
-        return run_on_dandelion_and_return(writer, sess, op_id, show, show_rows, con, std::move(physical_plan), converter_config, out_cols);
+        return run_on_dandelion_and_return(writer, sess, op_id, show, show_rows, con, std::move(physical_plan), compile_config->converter, out_cols);
     }
 } // namespace plume_spark

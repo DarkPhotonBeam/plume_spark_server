@@ -57,11 +57,12 @@ namespace plume_spark {
             ast::for_each_child(rel, [&](const ast::Relation &c) { collect_input_files(c, out); });
         }
 
-        absl::StatusOr<std::string> explain_string(const sc::Plan &plan, const sc::AnalyzePlanRequest::Explain::ExplainMode mode) {
+        absl::StatusOr<std::string> explain_string(const sc::Plan &plan, const sc::AnalyzePlanRequest::Explain::ExplainMode mode,
+                                                   const CompileConfig &cfg) {
             using Mode = sc::AnalyzePlanRequest::Explain;
             auto root = plan_root(plan);
             if (!root.ok()) return root.status();
-            auto compiled = compile(**root, /*physical=*/true);
+            auto compiled = compile(**root, /*physical=*/true, cfg);
             if (!compiled.ok()) return compiled.status();
 
             const std::string physical = absl::StrCat("== Physical Plan ==\n", compiled->plan->ToString(), "\n");
@@ -78,8 +79,7 @@ namespace plume_spark {
                     duckdb::DuckDB db(nullptr);
                     duckdb::Connection con(db);
                     if (auto st = register_local_tables(con, *compiled->ast); !st.ok()) return st;
-                    auto comp = plume::dandelion::BuildDandelionComposition(con, *compiled->plan, "my_comp",
-                                                                            make_converter_config());
+                    auto comp = plume::dandelion::BuildDandelionComposition(con, *compiled->plan, "my_comp", cfg.converter);
                     if (comp.is_error()) return absl::InternalError(comp.error_msg());
                     return absl::StrCat(physical, "\n== Dandelion Composition ==\n", comp.unwrap().dsl, "\n");
                 }
@@ -89,6 +89,8 @@ namespace plume_spark {
         }
 
         absl::Status analyze_plan_impl(Session &sess, const sc::AnalyzePlanRequest &req, sc::AnalyzePlanResponse &res) {
+            // only plans being compiled need it: a bad plume.* value doesn't fail e.g. spark_version
+            const auto cfg = make_compile_config(sess);
             using R = sc::AnalyzePlanRequest;
             switch (req.analyze_case()) {
                 case R::kSchema:
@@ -96,17 +98,18 @@ namespace plume_spark {
                     const bool is_schema = req.analyze_case() == R::kSchema;
                     auto root = plan_root(is_schema ? req.schema().plan() : req.tree_string().plan());
                     if (!root.ok()) return root.status();
+                    if (!cfg.ok()) return cfg.status();
                     std::vector<ast::OutputColumn> cols;
                     if ((*root)->has_sql()) {
                         auto query = sql_query((*root)->sql());
                         if (!query.ok()) return query.status();
                         duckdb::DuckDB db(nullptr);
                         duckdb::Connection con(db);
-                        auto compiled = compile_sql(con, *query, "analyze");
+                        auto compiled = compile_sql(con, *query, "analyze", *cfg);
                         if (!compiled.ok()) return compiled.status();
                         cols = std::move(compiled->cols);
                     } else {
-                        auto compiled = compile(**root, /*physical=*/false);
+                        auto compiled = compile(**root, /*physical=*/false, *cfg);
                         if (!compiled.ok()) return compiled.status();
                         cols = ast::output_of(*compiled->ast);
                     }
@@ -122,7 +125,8 @@ namespace plume_spark {
                     return absl::OkStatus();
                 }
                 case R::kExplain: {
-                    auto s = explain_string(req.explain().plan(), req.explain().explain_mode());
+                    if (!cfg.ok()) return cfg.status();
+                    auto s = explain_string(req.explain().plan(), req.explain().explain_mode(), *cfg);
                     if (!s.ok()) return s.status();
                     res.mutable_explain()->set_explain_string(*std::move(s));
                     return absl::OkStatus();
@@ -138,7 +142,8 @@ namespace plume_spark {
                                                                                  : req.input_files().plan();
                     auto root = plan_root(plan);
                     if (!root.ok()) return root.status();
-                    auto compiled = compile(**root, /*physical=*/false); // an invalid plan is an error, like in Spark
+                    if (!cfg.ok()) return cfg.status();
+                    auto compiled = compile(**root, /*physical=*/false, *cfg); // an invalid plan is an error, like in Spark
                     if (!compiled.ok()) return compiled.status();
                     if (req.analyze_case() == R::kIsLocal) {
                         res.mutable_is_local()->set_is_local(false); // no local relations yet
