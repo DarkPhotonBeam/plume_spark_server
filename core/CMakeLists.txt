@@ -4,6 +4,10 @@ include(cmake/PlumeDeps.cmake)
 
 add_library(plume_spark_core
         src/service.cpp
+        src/service/compile.cpp
+        src/service/dandelion.cpp
+        src/service/execute_plan.cpp
+        src/service/analyze_plan.cpp
         src/session_manager.cpp
         src/config_defaults.cpp
         src/ast_builder.cpp

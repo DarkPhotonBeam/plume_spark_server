@@ -1,0 +1,49 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <absl/status/status.h>
+#include <absl/status/statusor.h>
+#include <spark/connect/relations.pb.h>
+
+#include "duckdb/main/connection.hpp"
+#include "plume/catalog/catalog.hpp"
+#include "plume/parser/converter.hpp"
+#include "plume/parser/physical_plan.hpp"
+#include "plume_spark/ast/relation.hpp"
+
+namespace plume_spark {
+    plume::parser::ConverterConfig make_converter_config();
+
+    // Loads the data of every local source (local files, LocalRelation) in the plan into `con`, where plume's
+    // LOCAL_TABLE sources read it from when the composition is built. A source read twice is loaded once.
+    absl::Status register_local_tables(duckdb::Connection &con, const ast::Relation &root);
+
+    struct Compiled {
+        ast::RelPtr ast;
+        std::unique_ptr<plume::parser::PhysicalPlan> plan; // only set when asked for
+    };
+
+    // Resolves a plan into the AST and, if `physical`, lowers it to a plume physical plan (shared by
+    // ExecutePlan and AnalyzePlan).
+    // `limit` puts a Limit on top of the resolved plan (used by show(), which needs only the first rows).
+    absl::StatusOr<Compiled> compile(const ::spark::connect::Relation &root, bool physical,
+                                     std::optional<uint64_t> limit = std::nullopt);
+
+    struct CompiledSql {
+        std::shared_ptr<plume::catalog::SourceCatalog> catalog; // kept alive as long as the plan
+        std::shared_ptr<plume::parser::PhysicalPlan> plan;
+        std::vector<ast::OutputColumn> cols;
+    };
+
+    // The query of a Relation{sql}; parameterized SQL is not supported.
+    absl::StatusOr<std::string> sql_query(const ::spark::connect::SQL &sql);
+
+    // Compiles a SQL query (DuckDB dialect) with plume; `limit` caps the rows (used by show()).
+    absl::StatusOr<CompiledSql> compile_sql(duckdb::Connection &con, const std::string &query,
+                                            const std::string &name,
+                                            std::optional<uint64_t> limit = std::nullopt);
+} // namespace plume_spark
