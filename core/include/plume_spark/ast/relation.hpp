@@ -24,7 +24,11 @@ namespace plume_spark::ast {
 
     struct Read {
         std::shared_ptr<const catalog::DataSource> data_source;
-        std::vector<OutputColumn> output;
+        std::vector<OutputColumn> output; // the scanned columns: all of the source's, or a subset after pruning
+
+        // a copy of the predicates of the Filter directly above, for row group pruning (set by the optimizer);
+        // only a hint, the Filter stays in place. null -> none
+        ExprPtr pushed_filter = nullptr;
     };
 
     struct Filter {

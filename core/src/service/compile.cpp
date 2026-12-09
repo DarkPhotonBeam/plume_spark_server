@@ -10,7 +10,9 @@
 #include "plume/catalog/plume_remote.hpp"
 #include "plume/parser/compile.hpp"
 #include "plume_spark/ast_builder.hpp"
+#include "plume_spark/ast/format.hpp"
 #include "plume_spark/catalog/data_source.hpp"
+#include "plume_spark/optimizer/optimizer.hpp"
 #include "plume_spark/parser/builder.hpp"
 
 namespace plume_spark {
@@ -18,8 +20,8 @@ namespace plume_spark {
 
     plume::parser::ConverterConfig make_converter_config() {
         plume::parser::ConverterConfig cfg{};
-        cfg.filter_pushdown = false;
-        cfg.projection_pushdown = false;
+        cfg.filter_pushdown = true;
+        cfg.projection_pushdown = true;
         return cfg;
     }
 
@@ -54,9 +56,19 @@ namespace plume_spark {
         if (limit.has_value()) {
             out.ast = std::make_unique<ast::Relation>(std::nullopt, ast::Limit{std::move(out.ast), *limit});
         }
+        out.analyzed = ast::format_relation(*out.ast);
+
+        const auto cfg = make_converter_config();
+        auto optimized = optimizer::optimize(std::move(out.ast), {.filter_pushdown = cfg.filter_pushdown,
+                                                                  .projection_pushdown = cfg.projection_pushdown});
+        if (!optimized.ok()) {
+            spdlog::error("optimizing ast failed: {}", optimized.status().ToString());
+            return optimized.status();
+        }
+        out.ast = *std::move(optimized);
         if (!physical) return out;
 
-        parser::PlumeBuilder builder(*out.ast, make_converter_config());
+        parser::PlumeBuilder builder(*out.ast, cfg);
         auto plan = builder.convert();
         if (!plan.ok()) {
             spdlog::error("Building plume physical plan failed: {}", plan.status().ToString());

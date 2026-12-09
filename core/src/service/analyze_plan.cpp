@@ -70,7 +70,8 @@ namespace plume_spark {
                 case Mode::EXPLAIN_MODE_COST:      // no cost statistics to show
                 case Mode::EXPLAIN_MODE_FORMATTED:
                     return absl::StrCat("== Parsed Logical Plan ==\n", util::format_plan(plan), "\n",
-                                        "== Analyzed Logical Plan ==\n", ast::format_relation(*compiled->ast), "\n",
+                                        "== Analyzed Logical Plan ==\n", compiled->analyzed, "\n",
+                                        "== Optimized Logical Plan ==\n", ast::format_relation(*compiled->ast), "\n",
                                         physical);
                 case Mode::EXPLAIN_MODE_CODEGEN: {
                     // the closest thing to Spark's generated code: the Dandelion composition that would run

@@ -23,12 +23,13 @@ namespace plume_spark {
     absl::Status register_local_tables(duckdb::Connection &con, const ast::Relation &root);
 
     struct Compiled {
-        ast::RelPtr ast;
+        std::string analyzed; // the resolved AST before optimization, formatted (for explain)
+        ast::RelPtr ast;      // optimized
         std::unique_ptr<plume::parser::PhysicalPlan> plan; // only set when asked for
     };
 
-    // Resolves a plan into the AST and, if `physical`, lowers it to a plume physical plan (shared by
-    // ExecutePlan and AnalyzePlan).
+    // Resolves a plan into the AST, optimizes it (filter pushdown, column pruning) and, if `physical`, lowers it
+    // to a plume physical plan (shared by ExecutePlan and AnalyzePlan).
     // `limit` puts a Limit on top of the resolved plan (used by show(), which needs only the first rows).
     absl::StatusOr<Compiled> compile(const ::spark::connect::Relation &root, bool physical,
                                      std::optional<uint64_t> limit = std::nullopt);

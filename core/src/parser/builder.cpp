@@ -7,9 +7,11 @@
 #include "plume/execution/operators/limit.hpp"
 #include "plume/execution/operators/sort.hpp"
 #include "plume/execution/operators/join.hpp"
+#include <algorithm>
 #include <numeric>
 #include <tuple>
 #include "plume/parser/converter.hpp"
+#include "plume_spark/ast/expr_util.hpp"
 #include "plume_spark/parser/translations.hpp"
 #include "plume_spark/util/casts.hpp"
 
@@ -19,35 +21,13 @@ namespace plume_spark::parser {
     namespace pexe = plume::exec;
 
     namespace {
-        // flattens nested ANDs into their leaves
-        void collect_conjuncts(const ast::Expression &e, std::vector<const ast::Expression *> &out) {
-            if (const auto *bin = std::get_if<ast::Binary>(&e.node); bin != nullptr && bin->op == ast::BinOp::And) {
-                collect_conjuncts(*bin->lhs, out);
-                collect_conjuncts(*bin->rhs, out);
-                return;
-            }
-            out.push_back(&e);
-        }
-
-        void collect_refs(const ast::Expression &e, std::vector<ast::ColumnId> &out) {
-            auto visitor = util::overloaded{
-                [&](const ast::Unary &u) { collect_refs(*u.expr, out); },
-                [&](const ast::Binary &b) { collect_refs(*b.lhs, out); collect_refs(*b.rhs, out); },
-                [&](const ast::Reference &r) { out.push_back(r.id); },
-                [](const ast::Literal &) {},
-                [&](const ast::Cast &c) { collect_refs(*c.expr, out); },
-                [&](const ast::Coalesce &c) { for (const auto &a : c.args) collect_refs(*a, out); },
-            };
-            std::visit(visitor, e.node);
-        }
-
         enum class Side { None, Left, Right, Both };
 
         // which join input(s) the columns referenced by `e` come from
         absl::StatusOr<Side> side_of(const ast::Expression &e, const std::map<ast::ColumnId, uint32_t> &left,
                                      const std::map<ast::ColumnId, uint32_t> &right) {
             std::vector<ast::ColumnId> refs;
-            collect_refs(e, refs);
+            ast::collect_refs(e, refs);
             bool l = false, r = false;
             for (const auto &id : refs) {
                 if (left.contains(id)) l = true;
@@ -77,49 +57,73 @@ namespace plume_spark::parser {
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_read(const ast::Read &r) {
         auto plume_src = r.data_source->plume_src();
-        auto plume_src_schema = plume_src->schema;
-
-        if (!plume_src_schema.has_value()) {
+        if (!plume_src->schema.has_value()) {
             return absl::UnimplementedError("building plume schemas from scratch is not implemented");
         }
+        const plume::Schema &schema_full = *plume_src->schema;
 
-        plume::Schema schema_full = std::move(plume_src_schema.value());
-
-        if (cfg_.filter_pushdown) {
-            return absl::UnimplementedError("filter_pushdown is not implemented yet");
-        }
-
-        std::map<ast::ColumnId, uint32_t> pos;
-
-        plume::parser::PlanBuilder::SharedOpNode cur;
-
-        plume::parser::LeafStage *leaf_stage;
-        if (cfg_.projection_pushdown) {
-            return absl::UnimplementedError("projection_pushdown is not implemented yet");
-        } else {
-            cur = builder_.Scan(plume_src, schema_full, nullptr, nullptr);
-            leaf_stage = builder_.LeafStageAt(cur->stage_idx);
-
-            auto proj = std::make_shared<plume::exec::ProjectionTemplate>();
+        // storage index of each scanned column (r.output may be a pruned subset), in storage order
+        struct Scanned {
+            ast::ColumnId id;
+            uint32_t storage;
+        };
+        std::vector<Scanned> scanned;
+        scanned.reserve(r.output.size());
+        for (const auto &c : r.output) {
+            std::optional<uint32_t> found;
             for (uint32_t s = 0; s < schema_full.columns.size(); s++) {
-                const plume::Column &col = schema_full.columns[s];
-                std::optional<ast::ColumnId> found = std::nullopt;
-                for (auto c : r.output) {
-                    if (c.name != col.name) continue;
-                    if (found.has_value()) {
-                        return absl::InternalError(absl::StrCat("ambiguous column name mapping for '", col.name, "'"));
-                    }
-                    found = c.id;
+                if (schema_full.columns[s].name != c.name) continue;
+                if (found.has_value()) {
+                    return absl::InternalError(absl::StrCat("ambiguous column name mapping for '", c.name, "'"));
                 }
-                if (!found.has_value()) {
-                    return absl::NotFoundError(absl::StrCat("no ColumnId found for '", col.name, "'"));
-                }
-                pos[found.value()] = s;
-                proj->projections.push_back(pe::ExprNode::Reference(s, col.type));
+                found = s;
             }
-            cur = builder_.After(std::move(cur), std::move(proj), schema_full);
+            if (!found.has_value()) {
+                return absl::NotFoundError(absl::StrCat("column '", c.name, "' not found in the source schema"));
+            }
+            scanned.push_back({c.id, *found});
         }
+        std::ranges::sort(scanned, {}, &Scanned::storage);
+
+        std::map<ast::ColumnId, uint32_t> pos;         // -> index among the scanned columns
+        std::map<ast::ColumnId, uint32_t> storage_pos; // -> index in the source's full schema
+        plume::Schema schema_scanned;
+        auto projection = std::make_shared<std::vector<uint32_t>>();
+        for (uint32_t i = 0; i < scanned.size(); i++) {
+            pos[scanned[i].id] = i;
+            storage_pos[scanned[i].id] = scanned[i].storage;
+            projection->push_back(scanned[i].storage);
+            schema_scanned.columns.push_back(schema_full.columns[scanned[i].storage]);
+        }
+
+        // plume reads local tables whole (it ignores a pushed projection and filter for them)
+        const bool local = r.data_source->is_local();
+
+        // row group pruning hint; references storage indices. The exact filter stays in the Filter above.
+        std::shared_ptr<pe::ExprNode> pushed_filter;
+        if (cfg_.filter_pushdown && !local && r.pushed_filter) {
+            auto pred = translate_expr(*r.pushed_filter, storage_pos);
+            if (pred.ok()) pushed_filter = std::make_shared<pe::ExprNode>(*std::move(pred)); // else: just no pruning
+        }
+
+        const bool push_projection = cfg_.projection_pushdown && !local;
+        plume::parser::PlanBuilder::SharedOpNode cur =
+            push_projection ? builder_.Scan(plume_src, schema_scanned, std::move(projection), std::move(pushed_filter))
+                            : builder_.Scan(plume_src, schema_full, nullptr, std::move(pushed_filter));
+        plume::parser::LeafStage *leaf_stage = builder_.LeafStageAt(cur->stage_idx);
         leaf_stage->source_splits = split_count(plume_src->cardinality_total);
+        // PlanBuilder sets a stage's output schema only when it materializes an operator node in it, never for a
+        // bare Scan; a scan with no operator after it (a pushed projection) would otherwise output no columns.
+        leaf_stage->output_schema = cur->output_schema;
+
+        if (!push_projection) {
+            // select the scanned columns from the full row
+            auto proj = std::make_shared<plume::exec::ProjectionTemplate>();
+            for (const auto &sc : scanned) {
+                proj->projections.push_back(pe::ExprNode::Reference(sc.storage, schema_full.columns[sc.storage].type));
+            }
+            cur = builder_.After(std::move(cur), std::move(proj), std::move(schema_scanned));
+        }
 
         return Built{
             .node = cur,
@@ -434,7 +438,7 @@ namespace plume_spark::parser {
         // split the condition into equi keys and residual predicates
         // no condition (a cross product): no equi keys and no residual, so the constant key below matches every pair
         std::vector<const ast::Expression *> conjuncts;
-        if (j.condition) collect_conjuncts(*j.condition, conjuncts);
+        if (j.condition) ast::collect_conjuncts(*j.condition, conjuncts);
 
         std::vector<uint32_t> left_keys;
         std::vector<uint32_t> right_keys;

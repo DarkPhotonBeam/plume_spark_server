@@ -172,8 +172,10 @@ namespace plume_spark::ast {
             auto visitor = util::overloaded{
                 [&](const Read &r) -> std::string {
                     std::string fmt_name = absl::AsciiStrToLower(catalog::format_as(r.data_source->format()));
-                    return absl::StrCat("Relation ", fmt_name, " ",
-                                        list(r.output, [](const OutputColumn &c) { return col(c.id, c.name); }));
+                    std::string s = absl::StrCat("Relation ", fmt_name, " ",
+                                                 list(r.output, [](const OutputColumn &c) { return col(c.id, c.name); }));
+                    if (r.pushed_filter) absl::StrAppend(&s, ", PushedFilters: ", format_expr(*r.pushed_filter, names));
+                    return s;
                 },
                 [&](const Filter &f) -> std::string { return absl::StrCat("Filter ", format_expr(*f.condition, names)); },
                 [&](const Project &p) -> std::string {
