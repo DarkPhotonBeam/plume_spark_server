@@ -4,7 +4,7 @@ This is a Spark Connect server that supports execution via [Plume](https://githu
 
 ## Basic Usage:
 
-A Dandelion server running on port 9090 with Plume's functions registered is required. See the Plume repo for details.
+A Dandelion server with Plume's functions registered is required. See the Plume repo for details.
 
 Use a Spark Connect client (like Python's pyspark) to connect to the server and issue commands:
 
@@ -14,6 +14,8 @@ from pyspark.sql import SparkSession, functions as F
 server_url = "sc://localhost:15003" # currently this server uses 15003 as the port
 
 spark = SparkSession.builder.remote(remote_url).getOrCreate()
+
+spark.conf.set("plume.dandelionUrl", "http://localhost:8080")
 
 orders = spark.read.parquet("orders.parquet")
 customers = spark.read.parquet("customers.parquet")

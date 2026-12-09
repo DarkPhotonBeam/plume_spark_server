@@ -49,7 +49,9 @@ namespace plume_spark {
             return {grpc::StatusCode::INTERNAL, body.error_msg()};
         }
 
-        auto resp = run_on_dandelion(body.unwrap(), "http://localhost:9090/hot/matmul", std::chrono::seconds(60));
+        std::string url = sess.get_config("plume.dandelionUrl").value_or("http://localhost:8080");
+        spdlog::warn("DANDELION URL: {}", url);
+        auto resp = run_on_dandelion(body.unwrap(), url + "/hot/matmul", std::chrono::seconds(60));
         if (!resp.ok()) {
             spdlog::error("run on dandelion failed: {}", resp.status().ToString());
             return util::to_grpc(resp.status());
