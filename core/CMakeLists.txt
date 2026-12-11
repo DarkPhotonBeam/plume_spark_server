@@ -35,3 +35,13 @@ target_include_directories(plume_spark_core
 )
 
 target_link_libraries(plume_spark_core PUBLIC plume_spark::proto absl::status absl::statusor PRIVATE Arrow::arrow_static spdlog::spdlog Parquet::parquet_static plume cpr::cpr)
+
+# DuckDB's core_functions extension (avg, sum, ...) is statically linked but only usable once
+# registered; without it the SQL binder fails with "Scalar Function avg is not in the catalog".
+# plume registers it via a static initializer in glue_core_functions.cpp, which is not part of
+# the plume library. Inside a static library the unreferenced initializer would be dropped by the
+# linker, so its object file goes directly on the link line of every executable using
+# plume_spark_core.
+add_library(plume_spark_duckdb_glue OBJECT ${PLUME_DIR}/core/src/duckdb/glue_core_functions.cpp)
+target_link_libraries(plume_spark_duckdb_glue PRIVATE plume_duckdb)
+target_sources(plume_spark_core INTERFACE $<TARGET_OBJECTS:plume_spark_duckdb_glue>)
