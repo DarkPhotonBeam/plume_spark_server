@@ -34,7 +34,7 @@ orders
     .show()
 ```
 
-Currently only a subset of the Spark Connect DataFrame API is supported and SQL strings are not supported.
+Currently only a subset of the Spark Connect DataFrame API is supported and for spark.sql queries only the DuckDB SQL dialect used by Plume is supported.
 
 ## Configuration
 
