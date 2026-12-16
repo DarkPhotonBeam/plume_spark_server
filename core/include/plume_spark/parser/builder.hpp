@@ -32,6 +32,8 @@ namespace plume_spark::parser {
         absl::StatusOr<Built> build_limit(const ast::Limit &l);
         absl::StatusOr<Built> build_sort(const ast::Sort &s);
         absl::StatusOr<Built> build_aggregate(const ast::Aggregate &a);
+        // casts the aggregate results of `node` (an aggregate's output) to their Spark types where they differ
+        absl::StatusOr<plume::plan::NodeId> cast_agg_outputs(plume::plan::NodeId node, const ast::Aggregate &a);
         absl::StatusOr<Built> build_join(const ast::Join &j);
 
         absl::StatusOr<Built> build(const ast::Relation &rel);

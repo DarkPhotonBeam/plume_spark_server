@@ -26,6 +26,12 @@ namespace plume_spark {
         constexpr int kSumExtraPrecision   = 10;   // Spark Sum.resultType: bounded(p + 10, s)
         constexpr int kAvgExtraDigits      = 4;    // Spark Average.resultType: bounded(p + 4, s + 4)
 
+        // whether <, <=, >, >= apply: every atomic type orders; lists, structs and maps are not supported
+        bool is_orderable(const DataType &t) {
+            const TypeId id = t.id();
+            return id != TypeId::List && id != TypeId::Struct && id != TypeId::Map;
+        }
+
         std::string expr_case_name(const sc::Expression &e) {
             const auto *field = sc::Expression::descriptor()->FindFieldByNumber(e.expr_type_case());
             if (!field) return "EXPR_TYPE_NOT_SET";
@@ -253,12 +259,12 @@ namespace plume_spark {
                 break;
             case spark::connect::Expression_Literal::kString:
                 return lit_string(lit.string());
-            case spark::connect::Expression_Literal::kDate:
-                break;
-            case spark::connect::Expression_Literal::kTimestamp:
-                break;
-            case spark::connect::Expression_Literal::kTimestampNtz:
-                break;
+            case spark::connect::Expression_Literal::kDate: // days since the epoch
+                return expr(Literal{Value{Date{lit.date()}}}, DataType::date());
+            case spark::connect::Expression_Literal::kTimestamp: // microseconds since the epoch, UTC
+                return expr(Literal{Value{Timestamp{lit.timestamp()}}}, DataType::timestamp());
+            case spark::connect::Expression_Literal::kTimestampNtz: // microseconds, wall clock
+                return expr(Literal{Value{Timestamp{lit.timestamp_ntz()}}}, DataType::timestamp_ntz());
             case spark::connect::Expression_Literal::kCalendarInterval:
                 break;
             case spark::connect::Expression_Literal::kYearMonthInterval:
@@ -349,8 +355,27 @@ namespace plume_spark {
                 }
                 if (n_args == 1) {
                     // unary
-                    auto expr = build_expr(uf.arguments(0), scope);
-                    if (!expr.ok()) return expr.status();
+                    auto arg_res = build_expr(uf.arguments(0), scope);
+                    if (!arg_res.ok()) return arg_res.status();
+                    auto arg = *std::move(arg_res);
+                    if (name == "not") { // also what != arrives as: not(a == b)
+                        if (arg->type != dt::boolean() && arg->type != dt::null()) {
+                            return absl::InvalidArgumentError("type error: argument of NOT not of boolean type");
+                        }
+                        const bool nullable = arg->nullable;
+                        return expr(Unary{UnOp::Not, std::move(arg)}, dt::boolean(), nullable);
+                    }
+                    if (name == "negative") { // unary minus: -col
+                        if (!arg->type.is_numeric()) {
+                            return absl::InvalidArgumentError("type error: argument of unary minus not numeric");
+                        }
+                        if (arg->type.id() == types::TypeId::Decimal) {
+                            return absl::UnimplementedError("decimal unary minus is not implemented");
+                        }
+                        dt type = arg->type;
+                        const bool nullable = arg->nullable;
+                        return expr(Unary{UnOp::Negative, std::move(arg)}, std::move(type), nullable);
+                    }
                 }  else if (n_args == 2) {
                     // binary
                     auto lhs_res = build_expr(uf.arguments(0), scope);
@@ -367,33 +392,46 @@ namespace plume_spark {
                         if (lhs->type != dt::boolean() || rhs->type != dt::boolean()) {
                             return absl::InvalidArgumentError("type error: lhs or rhs of AND not of boolean type");
                         }
-                    } else if (name == "<=") {
-                        op = BinOp::Lte;
+                    } else if (name == "<=" || name == "<" || name == ">=" || name == ">") {
+                        op = name == "<=" ? BinOp::Lte : name == "<" ? BinOp::Lt : name == ">=" ? BinOp::Gte : BinOp::Gt;
                         rt = dt::boolean();
-                        if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
-                            return absl::InvalidArgumentError("type error: comparison on non-numeric types");
-                        }
-                    } else if (name == "<") {
-                        op = BinOp::Lt;
-                        rt = dt::boolean();
-                        if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
-                            return absl::InvalidArgumentError("type error: comparison on non-numeric types");
-                        }
-                    } else if (name == ">=") {
-                        op = BinOp::Gte;
-                        rt = dt::boolean();
-                        if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
-                            return absl::InvalidArgumentError("type error: comparison on non-numeric types");
-                        }
-                    }  else if (name == ">") {
-                        op = BinOp::Gt;
-                        rt = dt::boolean();
-                        if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
-                            return absl::InvalidArgumentError("type error: comparison on non-numeric types");
+                        // any atomic type orders (strings byte-wise, like Spark); the operands must still share a
+                        // common type, which coerce_to_common below checks
+                        if (!is_orderable(lhs->type) || !is_orderable(rhs->type)) {
+                            return absl::InvalidArgumentError(absl::StrCat("type error: '", name, "' on a complex type"));
                         }
                     } else if (name == "==") {
                         op = BinOp::Eq;
                         rt = dt::boolean();
+                    } else if (name == "+" || name == "-" || name == "*" || name == "/" || name == "%") {
+                        // arithmetic, typed like Spark: the operands' common type, except / which is always double
+                        const BinOp aop = name == "+" ? BinOp::Add : name == "-" ? BinOp::Sub
+                                        : name == "*" ? BinOp::Mul : name == "/" ? BinOp::Div : BinOp::Mod;
+                        if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
+                            return absl::UnimplementedError(absl::StrCat("'", name, "' on non-numeric types is not implemented"));
+                        }
+                        ExprPtr *const arith_operands[] = {&lhs, &rhs};
+                        auto common = coerce_to_common(arith_operands, absl::StrCat("'", name, "'"));
+                        if (!common.ok()) return common.status();
+                        if (common->id() == types::TypeId::Decimal) {
+                            // Spark widens the precision and scale per operator; not modeled yet
+                            return absl::UnimplementedError(absl::StrCat("decimal arithmetic ('", name, "') is not implemented"));
+                        }
+                        if (aop == BinOp::Mod && common->id() != types::TypeId::Float32 &&
+                            common->id() != types::TypeId::Float64) {
+                            // plume has no integer % kernel (DuckDB binds it only with a client context): the stage
+                            // fails at runtime, which currently surfaces as an empty result, so reject it here
+                            return absl::UnimplementedError("'%' on integer types is not implemented");
+                        }
+                        dt result = *common;
+                        if (aop == BinOp::Div) {
+                            lhs = cast_to(std::move(lhs), dt::float64());
+                            rhs = cast_to(std::move(rhs), dt::float64());
+                            result = dt::float64();
+                        }
+                        // division by zero: Spark in ANSI mode raises an error; plume's double kernels give inf/NaN
+                        const bool nullable = aop == BinOp::Div || aop == BinOp::Mod || lhs->nullable || rhs->nullable;
+                        return expr(Binary{aop, std::move(lhs), std::move(rhs)}, result, nullable);
                     } else {
                         return absl::UnimplementedError(absl::StrCat("binop '", name, "' not implemented"));
                     }
@@ -922,6 +960,16 @@ namespace plume_spark {
                 }
 
                 for (const auto &ge : rel.aggregate().grouping_expressions()) {
+                    if (ge.expr_type_case() == sc::Expression::kAlias) { // a computed (or renamed) key: a new column
+                        const auto &al = ge.alias();
+                        if (al.name_size() != 1) {
+                            return absl::UnimplementedError("alias with multiple names");
+                        }
+                        auto key = build_expr(al.expr(), scope);
+                        if (!key.ok()) return key.status();
+                        keys.push_back(NamedExpr{.id = fresh_id(), .name = al.name(0), .expr = *std::move(key)});
+                        continue;
+                    }
                     auto key = build_expr(ge, scope);
                     if (!key.ok()) return key.status();
                     const auto *ref = std::get_if<Reference>(&(*key)->node);
@@ -932,6 +980,30 @@ namespace plume_spark {
                 }
 
                 return std::make_unique<Relation>(plan_id, Aggregate{*std::move(input), std::move(keys), std::move(aggs)});
+            }
+            case spark::connect::Relation::kDeduplicate: {
+                const auto &d = rel.deduplicate();
+                if (d.within_watermark()) {
+                    return absl::UnimplementedError("deduplicate within watermark is not implemented");
+                }
+                if (!d.all_columns_as_keys()) {
+                    // dropDuplicates(subset): would keep first(...) of the other columns
+                    return absl::UnimplementedError("deduplicate on a subset of the columns is not implemented");
+                }
+                auto input = build_rel(d.input());
+                if (!input.ok()) return input.status();
+
+                // distinct(): an aggregate grouping by every column, without aggregates
+                std::vector<NamedExpr> keys;
+                for (const auto &c : output_of(**input)) {
+                    keys.push_back(NamedExpr{
+                        .id = c.id,
+                        .name = c.name,
+                        .expr = expr(Reference{c.id}, c.type, c.nullable),
+                        .qualifier = c.qualifier,
+                    });
+                }
+                return std::make_unique<Relation>(plan_id, Aggregate{*std::move(input), std::move(keys), {}});
             }
             case spark::connect::Relation::kShowString:
                 break;
