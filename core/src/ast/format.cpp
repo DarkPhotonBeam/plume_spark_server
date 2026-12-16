@@ -202,7 +202,11 @@ namespace plume_spark::ast {
                                             k.nulls == NullOrder::First ? " NULLS FIRST" : " NULLS LAST");
                     }));
                 },
-                [&](const Limit &l) -> std::string { return absl::StrCat("Limit ", l.limit); },
+                [&](const Limit &l) -> std::string {
+                    std::string s = l.limit.has_value() ? absl::StrCat("Limit ", *l.limit) : "Limit ALL";
+                    if (l.offset > 0) absl::StrAppend(&s, " OFFSET ", l.offset);
+                    return s;
+                },
                 [&](const SubqueryAlias &sa) -> std::string { return absl::StrCat("SubqueryAlias ", sa.alias); },
             };
             return std::visit(visitor, rel.node);

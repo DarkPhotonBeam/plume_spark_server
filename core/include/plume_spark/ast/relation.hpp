@@ -82,9 +82,11 @@ namespace plume_spark::ast {
         std::vector<SortKey> keys;
     };
 
+    // skips `offset` rows, then keeps at most `limit` rows (null -> all remaining)
     struct Limit {
         RelPtr input;
-        uint64_t limit;
+        std::optional<uint64_t> limit;
+        uint64_t offset = 0;
     };
 
     struct SubqueryAlias {

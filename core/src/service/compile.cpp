@@ -134,7 +134,7 @@ namespace plume_spark {
         }
         Compiled out{.ast = *std::move(ast), .plan = nullptr};
         if (limit.has_value()) {
-            out.ast = std::make_unique<ast::Relation>(std::nullopt, ast::Limit{std::move(out.ast), *limit});
+            out.ast = std::make_unique<ast::Relation>(std::nullopt, ast::Limit{.input = std::move(out.ast), .limit = *limit});
         }
         out.analyzed = ast::format_relation(*out.ast);
 

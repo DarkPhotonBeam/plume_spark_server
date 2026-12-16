@@ -19,6 +19,7 @@ namespace plume_spark::parser {
     private:
         plume::Schema schema_of(plume::plan::NodeId node) const { return plan_[node].OutputSchema(); }
         uint32_t WidthOf(plume::plan::NodeId node) const { return static_cast<uint32_t>(plan_[node].columns.size()); }
+        absl::StatusOr<plume::plan::NodeId> add_operator(plume::plan::NodeId input, std::shared_ptr<plume::exec::OperatorTemplate> op, const plume::Schema & schema);
 
         struct Built {
             plume::plan::NodeId node;

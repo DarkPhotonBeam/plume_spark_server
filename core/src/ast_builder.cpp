@@ -890,6 +890,20 @@ namespace plume_spark {
                 uint64_t limit = lim;
                 return std::make_unique<Relation>(plan_id, Limit{.input = *std::move(input), .limit = limit});
             }
+            case spark::connect::Relation::kOffset: {
+                auto input = build_rel(rel.offset().input());
+                if (!input.ok()) return input.status();
+                auto off = rel.offset().offset();
+                if (off < 0) {
+                    return absl::InvalidArgumentError("Offset must not be negative");
+                }
+                uint64_t offset = off;
+                return std::make_unique<Relation>(plan_id, Limit{
+                    .input = *std::move(input),
+                    .limit = std::nullopt,
+                    .offset = offset,
+                });
+            }
             case spark::connect::Relation::kAggregate: {
                 auto input = build_rel(rel.aggregate().input());
                 if (!input.ok()) return input.status();
