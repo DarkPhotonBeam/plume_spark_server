@@ -109,9 +109,9 @@ namespace plume_spark::parser {
             for (const auto &sc : scanned) {
                 t->projections.push_back(pe::ExprNode::Reference(sc.storage, schema_full.columns[sc.storage].type));
             }
-            auto cur_res = plan_.AddOperator(cur, std::move(t), schema_scanned);
-            if (!cur_res.is_ok()) return absl::InternalError(cur_res.error_msg());
-            cur = cur_res.unwrap();
+            auto cur_res = add_operator(cur, std::move(t), schema_scanned);
+            if (!cur_res.ok()) return cur_res.status();
+            cur = *cur_res;
         }
 
         return Built {
@@ -136,11 +136,11 @@ namespace plume_spark::parser {
         }
 
         const plume::Schema out = t->SchemaAfter(schema_of(prev->node));
-        auto cur = plan_.AddOperator(prev->node, std::move(t), out);
-        if (!cur.is_ok()) return absl::InternalError(cur.error_msg());
+        auto cur = add_operator(prev->node, std::move(t), out);
+        if (!cur.ok()) return cur.status();
 
         return Built {
-            .node = cur.unwrap(),
+            .node = *cur,
             .pos = new_pos,
         };
     }
@@ -155,18 +155,59 @@ namespace plume_spark::parser {
         const plume::Schema schema = schema_of(prev->node);
 
         auto t = std::make_shared<plume::exec::FilterTemplate>(*std::move(cond));
-        auto cur = plan_.AddOperator(prev->node, std::move(t), schema);
-        if (!cur.is_ok()) return absl::InternalError(cur.error_msg());
+        auto cur = add_operator(prev->node, std::move(t), schema);
+        if (!cur.ok()) return cur.status();
 
         return Built {
-            .node = cur.unwrap(),
+            .node = *cur,
             .pos = std::move(prev->pos),
         };
     }
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_limit(const ast::Limit &) { return todo("Limit"); }
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_limit(const ast::Limit &l) {
+        auto prev = build(*l.input);
+        if (!prev.ok()) return prev.status();
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_sort(const ast::Sort &) { return todo("Sort"); }
+        auto t = std::make_shared<pexe::LimitTemplate>();
+
+        t->has_limit = l.limit.has_value();
+        t->limit = l.limit.value_or(0);
+        t->offset = l.offset;
+
+        auto cur = add_operator(prev->node, std::move(t), schema_of(prev->node));
+        if (!cur.ok()) return cur.status();
+
+        return Built {
+            .node = *cur,
+            .pos = std::move(prev->pos),
+        };
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_sort(const ast::Sort &s) {
+        auto prev = build(*s.input);
+        if (!prev.ok()) return prev.status();
+
+        std::vector<plume::exec::SortKey> sort_keys;
+        sort_keys.reserve(s.keys.size());
+        for (auto &sk : s.keys) {
+            auto e = translate_expr(*sk.expr, prev->pos);
+            if (!e.ok()) return e.status();
+            plume::exec::SortKey key;
+            key.expr = *std::move(e);
+            key.order = (sk.dir == ast::SortDir::Asc) ? pexe::SortOrder::ASCENDING : pexe::SortOrder::DESCENDING;
+            key.null_order = (sk.nulls == ast::NullOrder::First) ? pexe::NullOrder::NULLS_FIRST : pexe::NullOrder::NULLS_LAST;
+            sort_keys.push_back(std::move(key));
+        }
+        auto t = std::make_shared<pexe::SortTemplate>(std::move(sort_keys));
+
+        auto cur = add_operator(prev->node, std::move(t), schema_of(prev->node));
+        if (!cur.ok()) return cur.status();
+
+        return Built {
+            .node = *cur,
+            .pos = std::move(prev->pos),
+        };
+    }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &) { return todo("Aggregate"); }
 
@@ -204,5 +245,13 @@ namespace plume_spark::parser {
         plan_.root = built->node;
         // client facing output names are set on the physical plan's output schema (see compile())
         return std::move(plan_);
+    }
+
+    // wrapper for plan_.AddOperator for absl StatusOr
+    absl::StatusOr<plume::plan::NodeId> PlumeBuilder::add_operator(plume::plan::NodeId input,
+        std::shared_ptr<plume::exec::OperatorTemplate> op, const plume::Schema &schema) {
+        auto s = plan_.AddOperator(input, op, schema);
+        if (!s.is_ok()) return absl::InternalError(s.error_msg());
+        return s.unwrap();
     }
 }
