@@ -17,6 +17,9 @@ namespace plume_spark::parser {
 
         absl::StatusOr<plume::plan::LogicalPlan> convert();
     private:
+        plume::Schema schema_of(plume::plan::NodeId node) const { return plan_[node].OutputSchema(); }
+        uint32_t WidthOf(plume::plan::NodeId node) const { return static_cast<uint32_t>(plan_[node].columns.size()); }
+
         struct Built {
             plume::plan::NodeId node;
             std::map<ast::ColumnId, uint32_t> pos;   // ColumnId -> position in plan_[node]'s output
@@ -32,8 +35,11 @@ namespace plume_spark::parser {
 
         absl::StatusOr<Built> build(const ast::Relation &rel);
 
+        std::shared_ptr<plume::plan::ScanSource> new_scan(std::shared_ptr<plume::catalog::DataSource> source);
+
         const ast::Relation &ast_;
         plume::plan::PlannerConfig cfg_;
         plume::plan::LogicalPlan plan_;
+        std::map<const plume::catalog::DataSource *, std::shared_ptr<const plume::plan::SourceDescriptor>> descriptors_;
     };
 }
