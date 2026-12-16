@@ -9,7 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include "duckdb/main/database.hpp"
-#include "plume/dandelion/composition.hpp"
+#include "plume/catalog/composition_inputs.hpp"
 #include "plume_spark/ast/format.hpp"
 #include "plume_spark/config_defaults.hpp"
 #include "plume_spark/service/compile.hpp"
@@ -79,7 +79,7 @@ namespace plume_spark {
                     duckdb::DuckDB db(nullptr);
                     duckdb::Connection con(db);
                     if (auto st = register_local_tables(con, *compiled->ast); !st.ok()) return st;
-                    auto comp = plume::dandelion::BuildDandelionComposition(con, *compiled->plan, "my_comp", cfg.converter);
+                    auto comp = plume::catalog::BuildDandelionComposition(con, *compiled->plan, "my_comp", cfg.converter);
                     if (comp.is_error()) return absl::InternalError(comp.error_msg());
                     return absl::StrCat(physical, "\n== Dandelion Composition ==\n", comp.unwrap().dsl, "\n");
                 }

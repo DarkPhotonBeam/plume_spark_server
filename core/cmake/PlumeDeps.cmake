@@ -1,7 +1,7 @@
 # Builds DuckDB (pinned + patched like plume expects) and plume's core library
 # (with the compile layer) as part of this CMake project. Provides target `plume`.
 include(FetchContent)
-set(PLUME_DIR ${CMAKE_SOURCE_DIR}/third_party/plume)   # git submodule, branch duckdb_extension
+set(PLUME_DIR ${CMAKE_SOURCE_DIR}/third_party/plume)   # git submodule, branch plume_spark_server
 
 # --- DuckDB: same tag and patches as plume's scripts/setup_duckdb.sh -------------------------
 file(GLOB PLUME_DUCKDB_PATCHES ${PLUME_DIR}/cmake/duckdb_patches/*.patch)

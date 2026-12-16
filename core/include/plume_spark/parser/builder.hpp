@@ -1,23 +1,26 @@
 #pragma once
-#include "plume_spark/ast_builder.hpp"
+#include <map>
+
+#include <absl/status/statusor.h>
+
 #include "plume_spark/ast/relation.hpp"
-#include <plume/parser/converter.hpp>
-#include <plume/parser/physical_plan.hpp>
+#include <plume/plan/config.hpp>
+#include <plume/plan/logical_plan.hpp>
 
 namespace plume_spark::parser {
 
+    // Lowers the optimized AST into a plume LogicalPlan. Physical planning (stages, exchanges, splits,
+    // early aggregation, dynamic filters) is plume's job: see plume::plan::PlanStatically.
     class PlumeBuilder {
     public:
-        explicit PlumeBuilder(const ast::Relation &ast, plume::parser::ConverterConfig cfg) : ast_(std::move(ast)), cfg_(cfg), builder_(cfg.optimize_remote_fetching) {}
+        explicit PlumeBuilder(const ast::Relation &ast, plume::plan::PlannerConfig cfg) : ast_(ast), cfg_(std::move(cfg)) {}
 
-        absl::StatusOr<std::unique_ptr<plume::parser::PhysicalPlan>> convert();
+        absl::StatusOr<plume::plan::LogicalPlan> convert();
     private:
         struct Built {
-            plume::parser::PlanBuilder::SharedOpNode node;
-            std::map<ast::ColumnId, uint32_t> pos;   // ColumnId -> index in node->output_schema
+            plume::plan::NodeId node;
+            std::map<ast::ColumnId, uint32_t> pos;   // ColumnId -> position in plan_[node]'s output
         };
-
-        uint32_t split_count(uint64_t estimated_rows) const;
 
         absl::StatusOr<Built> build_read(const ast::Read &r);
         absl::StatusOr<Built> build_project(const ast::Project &p);
@@ -27,12 +30,10 @@ namespace plume_spark::parser {
         absl::StatusOr<Built> build_aggregate(const ast::Aggregate &a);
         absl::StatusOr<Built> build_join(const ast::Join &j);
 
-        absl::StatusOr<plume::parser::PlanBuilder::SharedOpNode> cast_agg_outputs(plume::parser::PlanBuilder::SharedOpNode node, const ast::Aggregate &a);
-
         absl::StatusOr<Built> build(const ast::Relation &rel);
 
         const ast::Relation &ast_;
-        plume::parser::ConverterConfig cfg_;
-        plume::parser::PlanBuilder builder_;
+        plume::plan::PlannerConfig cfg_;
+        plume::plan::LogicalPlan plan_;
     };
 }
