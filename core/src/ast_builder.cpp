@@ -3,6 +3,7 @@
 #include <plume/catalog/parquet.hpp>
 #include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
@@ -25,6 +26,10 @@ namespace plume_spark {
         constexpr int kMaxDecimalPrecision = 38;   // Spark DecimalType.MAX_PRECISION (128-bit unscaled value)
         constexpr int kSumExtraPrecision   = 10;   // Spark Sum.resultType: bounded(p + 10, s)
         constexpr int kAvgExtraDigits      = 4;    // Spark Average.resultType: bounded(p + 4, s + 4)
+
+        // spark.range is generated on the server and shipped to Dandelion as a local table (loaded cell by cell):
+        // above this many rows that gets too slow and large, so it is refused instead
+        constexpr int64_t kMaxLocalRangeRows = 10'000'000;
 
         // whether <, <=, >, >= apply: every atomic type orders; lists, structs and maps are not supported
         bool is_orderable(const DataType &t) {
@@ -728,6 +733,46 @@ namespace plume_spark {
                 auto cols = generate_columns(**ds);
                 if (!cols.ok()) return cols.status();
 
+                return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
+            }
+            case spark::connect::Relation::kRange: {
+                // generated here as a local relation with a single non-nullable bigint column `id`, like Spark's
+                const auto &rg = rel.range();
+                const int64_t start = rg.has_start() ? rg.start() : 0;
+                const int64_t end = rg.end();
+                const int64_t step = rg.step();
+                if (step == 0) return absl::InvalidArgumentError("range: step must not be 0");
+
+                // the number of rows, ceil((end - start) / step) if positive; in 128 bits, so it cannot overflow
+                const absl::int128 span = absl::int128(end) - start;
+                absl::int128 n = 0;
+                if ((step > 0 && span > 0) || (step < 0 && span < 0)) {
+                    const absl::int128 s = step;
+                    n = (span + s + (step > 0 ? -1 : 1)) / s;
+                }
+                if (n > kMaxLocalRangeRows) {
+                    return absl::UnimplementedError(absl::StrCat("range: more than ", kMaxLocalRangeRows,
+                                                                 " rows are not supported (generated locally)"));
+                }
+                const auto rows = static_cast<int64_t>(n);
+
+                arrow::Int64Builder builder;
+                if (auto st = builder.Reserve(rows); !st.ok()) return absl::InternalError(st.ToString());
+                int64_t v = start;
+                for (int64_t i = 0; i < rows; i++) {
+                    builder.UnsafeAppend(v);
+                    if (i + 1 < rows) v += step; // the last value is within [start, end): no step past it
+                }
+                std::shared_ptr<arrow::Array> ids;
+                if (auto st = builder.Finish(&ids); !st.ok()) return absl::InternalError(st.ToString());
+                auto table = arrow::Table::Make(
+                    arrow::schema({arrow::field("id", arrow::int64(), /*nullable=*/false)}), {ids});
+
+                auto ds = catalog::DataSource::local_relation(std::move(table));
+                if (!ds.ok()) return ds.status();
+                auto cols = generate_columns(**ds);
+                if (!cols.ok()) return cols.status();
+                (*cols)[0].nullable = false; // Spark's range id is not nullable
                 return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
             }
             case spark::connect::Relation::kCachedLocalRelation:
