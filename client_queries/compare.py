@@ -6,7 +6,11 @@ import pandas as pd
 
 def normalize(df: pd.DataFrame, ordered: bool) -> pd.DataFrame:
     if not ordered:   # row order is undefined without orderBy (and for ties)
+        # sort by column position: a join can output the same name twice (e.g. customer_id from both sides)
+        names = df.columns
+        df = df.set_axis(range(len(names)), axis=1)
         df = df.sort_values(list(df.columns), na_position="last", kind="mergesort")
+        df = df.set_axis(names, axis=1)
     return df.reset_index(drop=True)
 
 

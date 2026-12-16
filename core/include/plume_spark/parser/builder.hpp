@@ -18,7 +18,7 @@ namespace plume_spark::parser {
         absl::StatusOr<plume::plan::LogicalPlan> convert();
     private:
         plume::Schema schema_of(plume::plan::NodeId node) const { return plan_[node].OutputSchema(); }
-        uint32_t WidthOf(plume::plan::NodeId node) const { return static_cast<uint32_t>(plan_[node].columns.size()); }
+        uint32_t width_of(plume::plan::NodeId node) const { return static_cast<uint32_t>(plan_[node].columns.size()); }
         absl::StatusOr<plume::plan::NodeId> add_operator(plume::plan::NodeId input, std::shared_ptr<plume::exec::OperatorTemplate> op, const plume::Schema & schema);
 
         struct Built {
@@ -35,6 +35,9 @@ namespace plume_spark::parser {
         // casts the aggregate results of `node` (an aggregate's output) to their Spark types where they differ
         absl::StatusOr<plume::plan::NodeId> cast_agg_outputs(plume::plan::NodeId node, const ast::Aggregate &a);
         absl::StatusOr<Built> build_join(const ast::Join &j);
+        // passes every column of `node` on and appends `value`; returns the new node and the appended column's index
+        absl::StatusOr<std::pair<plume::plan::NodeId, uint32_t>> append_column(plume::plan::NodeId node,
+                                                                               plume::expr::ExprNode value);
 
         absl::StatusOr<Built> build(const ast::Relation &rel);
 
