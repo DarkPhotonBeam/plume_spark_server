@@ -44,11 +44,125 @@ namespace plume_spark::parser {
         }
     }
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_read(const ast::Read &) { return todo("Read"); }
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_read(const ast::Read &r) {
+        auto plume_src = r.data_source->plume_src();
+        if (!plume_src->schema.has_value()) {
+            return absl::UnimplementedError("building plume schemas from scratch is not implemented");
+        }
+        const plume::Schema &schema_full = *plume_src->schema;
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_project(const ast::Project &) { return todo("Project"); }
+        struct Scanned {
+            ast::ColumnId id;
+            uint32_t storage;
+        };
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_filter(const ast::Filter &) { return todo("Filter"); }
+        std::vector<Scanned> scanned;
+        scanned.reserve(r.output.size());
+        for (const auto &c : r.output) {
+            std::optional<uint32_t> found;
+            for (uint32_t s = 0; s < schema_full.columns.size(); s++) {
+                if (schema_full.columns[s].name != c.name) continue;
+                if (found.has_value()) {
+                    return absl::InternalError(absl::StrCat("ambiguous column name mapping for '", c.name, "'"));
+                }
+                found = s;
+            }
+            if (!found.has_value()) {
+                return absl::NotFoundError(absl::StrCat("column '", c.name, "' not found in the source schema"));
+            }
+            scanned.push_back({c.id, *found});
+        }
+        std::ranges::sort(scanned, {}, &Scanned::storage);
+
+        std::map<ast::ColumnId, uint32_t> pos;
+        std::map<ast::ColumnId, uint32_t> storage_pos; // index in full schema
+        plume::Schema schema_scanned;
+        auto projection = std::make_shared<std::vector<uint32_t>>();
+        for (uint32_t i = 0; i < scanned.size(); i++) {
+            pos[scanned[i].id] = i;
+            storage_pos[scanned[i].id] = scanned[i].storage;
+            projection->push_back(scanned[i].storage);
+            schema_scanned.columns.push_back(schema_full.columns[scanned[i].storage]);
+        }
+
+        // plume reads local tables whole (it ignores a pushed projection and filter for them)
+        const bool local = r.data_source->is_local();
+
+        // row group pruning hint; references file columns. The exact filter stays in the Filter above.
+        std::shared_ptr<pe::ExprNode> pushed_filter = nullptr;
+        if (cfg_.filter_pushdown && !local && r.pushed_filter) {
+            auto pred = translate_expr(*r.pushed_filter, storage_pos);
+            if (pred.ok()) pushed_filter = std::make_shared<pe::ExprNode>(*std::move(pred)); // else: just no pruning
+        }
+
+        const bool push_projection = cfg_.projection_pushdown && !local;
+        auto scan = new_scan(plume_src);
+        scan->pushed_filter = std::move(pushed_filter);
+        pp::NodeId cur;
+        if (push_projection) {
+            scan->projection = std::move(projection);
+            cur = plan_.AddScan(std::move(scan), schema_scanned);
+        } else {
+            cur = plan_.AddScan(std::move(scan), schema_full);
+            // select the scanned columns from the full row
+            auto t = std::make_shared<pexe::ProjectionTemplate>();
+            for (const auto &sc : scanned) {
+                t->projections.push_back(pe::ExprNode::Reference(sc.storage, schema_full.columns[sc.storage].type));
+            }
+            auto cur_res = plan_.AddOperator(cur, std::move(t), schema_scanned);
+            if (!cur_res.is_ok()) return absl::InternalError(cur_res.error_msg());
+            cur = cur_res.unwrap();
+        }
+
+        return Built {
+            .node = cur,
+            .pos = std::move(pos),
+        };
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_project(const ast::Project &p) {
+        auto prev = build(*p.input);
+        if (!prev.ok()) return prev.status();
+
+        std::map<ast::ColumnId, uint32_t> new_pos;
+
+        auto t = std::make_shared<pexe::ProjectionTemplate>();
+        t->projections.reserve(p.columns.size());
+        for (auto &ne : p.columns) {
+            auto e = translate_expr(*ne.expr, prev->pos);
+            if (!e.ok()) return e.status();
+            new_pos[ne.id] = t->projections.size();
+            t->projections.push_back(std::move(*e));
+        }
+
+        const plume::Schema out = t->SchemaAfter(schema_of(prev->node));
+        auto cur = plan_.AddOperator(prev->node, std::move(t), out);
+        if (!cur.is_ok()) return absl::InternalError(cur.error_msg());
+
+        return Built {
+            .node = cur.unwrap(),
+            .pos = new_pos,
+        };
+    }
+
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_filter(const ast::Filter &f) {
+        auto prev = build(*f.input);
+        if (!prev.ok()) return prev.status();
+
+        auto cond = translate_expr(*f.condition, prev->pos);
+        if (!cond.ok()) return cond.status();
+
+        const plume::Schema schema = schema_of(prev->node);
+
+        auto t = std::make_shared<plume::exec::FilterTemplate>(*std::move(cond));
+        auto cur = plan_.AddOperator(prev->node, std::move(t), schema);
+        if (!cur.is_ok()) return absl::InternalError(cur.error_msg());
+
+        return Built {
+            .node = cur.unwrap(),
+            .pos = std::move(prev->pos),
+        };
+    }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_limit(const ast::Limit &) { return todo("Limit"); }
 
@@ -71,6 +185,17 @@ namespace plume_spark::parser {
             [this](const ast::SubqueryAlias &sa) -> R { return build(*sa.input); },
         };
         return std::visit(visitor, rel.node);
+    }
+
+    std::shared_ptr<plume::plan::ScanSource> PlumeBuilder::new_scan(std::shared_ptr<plume::catalog::DataSource> source) {
+        auto &descriptor = descriptors_[source.get()];
+        if (!descriptor) {
+            descriptor = std::make_shared<const pp::SourceDescriptor>(plume::catalog::Describe(*source));
+        }
+        auto scan = std::make_shared<pp::ScanSource>();
+        scan->source = descriptor;
+        scan->data_source = std::move(source);
+        return scan;
     }
 
     absl::StatusOr<plume::plan::LogicalPlan> PlumeBuilder::convert() {
