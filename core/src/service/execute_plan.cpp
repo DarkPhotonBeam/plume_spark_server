@@ -7,8 +7,8 @@
 #include <spdlog/spdlog.h>
 
 #include "duckdb/main/database.hpp"
+#include "plume/catalog/composition_inputs.hpp"
 #include "plume/dandelion/composition.hpp"
-#include "plume/parser/compile.hpp"
 #include "plume_spark/service/compile.hpp"
 #include "plume_spark/service/dandelion.hpp"
 #include "plume_spark/util/casts.hpp"
@@ -30,11 +30,8 @@ namespace plume_spark {
         }
     }
 
-    static grpc::Status run_on_dandelion_and_return(grpc::ServerWriter<sc::ExecutePlanResponse> *writer, Session &sess, const std::string &op_id, const sc::ShowString *show, const int show_rows, duckdb::Connection &con, std::shared_ptr<plume::parser::PhysicalPlan> plan, const plume::parser::ConverterConfig &converter_config, const std::vector<ast::OutputColumn> &spark_cols) {
-        plume::parser::CompiledComposition cc;
-        cc.plan = std::move(plan);
-
-        auto comp_res = plume::dandelion::BuildDandelionComposition(con, *cc.plan, "my_comp", converter_config);
+    static grpc::Status run_on_dandelion_and_return(grpc::ServerWriter<sc::ExecutePlanResponse> *writer, Session &sess, const std::string &op_id, const sc::ShowString *show, const int show_rows, duckdb::Connection &con, std::shared_ptr<plume::plan::PhysicalPlan> plan, const plume::plan::PlannerConfig &converter_config, const std::vector<ast::OutputColumn> &spark_cols) {
+        auto comp_res = plume::catalog::BuildDandelionComposition(con, *plan, "my_comp", converter_config);
         if (comp_res.is_error()) {
             spdlog::error("Building Dandelion Composition failed: {}", comp_res.error_msg());
             return {grpc::StatusCode::INTERNAL, comp_res.error_msg()};
@@ -57,7 +54,7 @@ namespace plume_spark {
             return util::to_grpc(resp.status());
         }
 
-        auto text = plume::dandelion::ParseAndRenderResponseBody(*resp, cc.plan->output_schema);
+        auto text = plume::dandelion::ParseAndRenderResponseBody(*resp, plan->output_schema);
         //spdlog::info("result:\n{}", text.is_ok() ? text.unwrap() : text.error_msg());
 
 
@@ -70,7 +67,7 @@ namespace plume_spark {
 
         //const auto out_cols = ast::output_of(*ast);
         const std::string tz = sess.get_config("spark.sql.session.timeZone").value_or("UTC");
-        auto batches_res = to_record_batches(con, owned_sets, cc.plan->output_schema, spark_cols, tz);
+        auto batches_res = to_record_batches(con, owned_sets, plan->output_schema, spark_cols, tz);
         if (!batches_res.ok()) return {grpc::StatusCode::INTERNAL, batches_res.status().ToString()};
         auto batches = *batches_res;
 
@@ -185,7 +182,7 @@ namespace plume_spark {
         const std::optional<uint64_t> limit =
             show ? std::optional<uint64_t>(static_cast<uint64_t>(show_rows) + 1) : std::nullopt;
 
-        std::shared_ptr<plume::parser::PhysicalPlan> physical_plan;
+        std::shared_ptr<plume::plan::PhysicalPlan> physical_plan;
         std::shared_ptr<plume::catalog::SourceCatalog> sql_catalog; // keeps a SQL plan's sources alive
         std::vector<ast::OutputColumn> out_cols;
 

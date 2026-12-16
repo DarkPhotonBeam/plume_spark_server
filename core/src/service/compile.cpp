@@ -13,6 +13,7 @@
 #include "duckdb/main/database.hpp"
 #include "plume/catalog/plume_remote.hpp"
 #include "plume/parser/compile.hpp"
+#include "plume/plan/planner.hpp"
 #include "plume_spark/ast_builder.hpp"
 #include "plume_spark/ast/format.hpp"
 #include "plume_spark/catalog/data_source.hpp"
@@ -23,7 +24,7 @@ namespace plume_spark {
     namespace sc = ::spark::connect;
 
     namespace {
-        using plume::parser::ConverterConfig;
+        using ConverterConfig = plume::plan::PlannerConfig;
 
         bool parse_value(std::string_view s, bool &out) {
             if (!absl::EqualsIgnoreCase(s, "true") && !absl::EqualsIgnoreCase(s, "false")) return false;
@@ -147,12 +148,27 @@ namespace plume_spark {
         if (!physical) return out;
 
         parser::PlumeBuilder builder(*out.ast, cfg.converter);
-        auto plan = builder.convert();
-        if (!plan.ok()) {
-            spdlog::error("Building plume physical plan failed: {}", plan.status().ToString());
-            return plan.status();
+        auto logical = builder.convert();
+        if (!logical.ok()) {
+            spdlog::error("Building plume logical plan failed: {}", logical.status().ToString());
+            return logical.status();
         }
-        out.plan = *std::move(plan);
+        spdlog::debug("plume logical plan:\n{}", logical->ToString());
+
+        auto physical_res = plume::plan::PlanStatically(*std::move(logical), cfg.converter);
+        if (physical_res.is_error()) {
+            spdlog::error("Planning plume physical plan failed: {}", physical_res.error_msg());
+            return absl::InternalError(absl::StrCat("planning plume physical plan failed: ", physical_res.error_msg()));
+        }
+        out.plan = std::move(physical_res).unwrap();
+
+        // client facing names (plume's names are internal)
+        const auto cols = ast::output_of(*out.ast);
+        auto &schema_cols = out.plan->output_schema.columns;
+        if (cols.size() != schema_cols.size())
+            return absl::InternalError(absl::StrCat("plan root has ", schema_cols.size(), " columns, AST says ", cols.size()));
+        for (size_t i = 0; i < cols.size(); ++i) schema_cols[i].name = cols[i].name;
+
         spdlog::debug("plume physical plan:\n{}", out.plan->ToString());
         return out;
     }

@@ -17,7 +17,7 @@ namespace {
     TEST(CompileConfig, DefaultsWhenUnset) {
         const auto cfg = config_from();
         ASSERT_TRUE(cfg.ok()) << cfg.status();
-        const plume::parser::ConverterConfig def{};
+        const plume::plan::PlannerConfig def{};
         EXPECT_EQ(cfg->converter.filter_pushdown, def.filter_pushdown);
         EXPECT_EQ(cfg->converter.projection_pushdown, def.projection_pushdown);
         EXPECT_EQ(cfg->converter.max_splits, def.max_splits);

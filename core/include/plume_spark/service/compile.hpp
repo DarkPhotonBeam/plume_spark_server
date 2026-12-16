@@ -11,8 +11,8 @@
 
 #include "duckdb/main/connection.hpp"
 #include "plume/catalog/catalog.hpp"
-#include "plume/parser/converter.hpp"
-#include "plume/parser/physical_plan.hpp"
+#include "plume/plan/config.hpp"
+#include "plume/plan/physical_plan.hpp"
 #include "plume_spark/ast/relation.hpp"
 #include "plume_spark/catalog/data_source.hpp"
 #include "plume_spark/session.hpp"
@@ -20,7 +20,7 @@
 namespace plume_spark {
     // Settings for compiling a plan with plume, read from the session's config.
     struct CompileConfig {
-        plume::parser::ConverterConfig converter;                // plume.converter.*
+        plume::plan::PlannerConfig converter;                    // plume.converter.*
         size_t fetcher_threads = catalog::kDefaultFetcherThreads; // plume.fetcherThreads
     };
 
@@ -34,7 +34,7 @@ namespace plume_spark {
     struct Compiled {
         std::string analyzed; // the resolved AST before optimization, formatted (for explain)
         ast::RelPtr ast;      // optimized
-        std::unique_ptr<plume::parser::PhysicalPlan> plan; // only set when asked for
+        std::unique_ptr<plume::plan::PhysicalPlan> plan; // only set when asked for
     };
 
     // Resolves a plan into the AST, optimizes it (filter pushdown, column pruning) and, if `physical`, lowers it
@@ -46,7 +46,7 @@ namespace plume_spark {
 
     struct CompiledSql {
         std::shared_ptr<plume::catalog::SourceCatalog> catalog; // kept alive as long as the plan
-        std::shared_ptr<plume::parser::PhysicalPlan> plan;
+        std::shared_ptr<plume::plan::PhysicalPlan> plan;
         std::vector<ast::OutputColumn> cols;
     };
 

@@ -34,7 +34,7 @@ target_include_directories(plume_spark_core
         PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
 
-target_link_libraries(plume_spark_core PUBLIC plume_spark::proto absl::status absl::statusor PRIVATE Arrow::arrow_static spdlog::spdlog Parquet::parquet_static plume cpr::cpr)
+target_link_libraries(plume_spark_core PUBLIC plume_spark::proto absl::status absl::statusor absl::strings absl::function_ref PRIVATE Arrow::arrow_static spdlog::spdlog Parquet::parquet_static plume cpr::cpr)
 
 # DuckDB's core_functions extension (avg, sum, ...) is statically linked but only usable once
 # registered; without it the SQL binder fails with "Scalar Function avg is not in the catalog".
