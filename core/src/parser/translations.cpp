@@ -77,8 +77,8 @@ namespace plume_spark::parser {
                 return duckdb::Value::DATE(d);
             },
             [](const ast::Timestamp &t) -> absl::StatusOr<duckdb::Value> {
-                duckdb::timestamp_t tt(t.micros);
-                return duckdb::Value::TIMESTAMP(tt);
+                // plume has no timestamp type: timestamps are int64 microseconds (see translate_col_type)
+                return duckdb::Value::BIGINT(t.micros);
             },
             [type](const ast::ListValue &lv) -> absl::StatusOr<duckdb::Value> {
                 duckdb::vector<duckdb::Value> vals;
@@ -142,6 +142,17 @@ namespace plume_spark::parser {
                     *rhs,
                 };
 
+                // arithmetic: DuckDB's operator functions; the AST already cast the operands to the result type
+                // (to double for /)
+                switch (b.op) {
+                    case ast::BinOp::Add: return pe::ExprNode::Function("+", *t, std::move(children));
+                    case ast::BinOp::Sub: return pe::ExprNode::Function("-", *t, std::move(children));
+                    case ast::BinOp::Mul: return pe::ExprNode::Function("*", *t, std::move(children));
+                    case ast::BinOp::Div: return pe::ExprNode::Function("/", *t, std::move(children));
+                    case ast::BinOp::Mod: return pe::ExprNode::Function("%", *t, std::move(children));
+                    default: break;
+                }
+
                 auto op = translate_binop(b.op);
                 if (!op.ok()) return op.status();
 
@@ -162,8 +173,17 @@ namespace plume_spark::parser {
 
                 return absl::UnimplementedError("binary operator not implemented");
             },
-            [](const ast::Unary &) -> absl::StatusOr<pe::ExprNode> {
-                return absl::UnimplementedError("expr unary not implemented");
+            [&](const ast::Unary &u) -> absl::StatusOr<pe::ExprNode> {
+                auto child = translate_expr(*u.expr, pos);
+                if (!child.ok()) return child.status();
+                switch (u.op) {
+                    case ast::UnOp::Not:
+                        return pe::ExprNode::Operator(duckdb::ExpressionType::OPERATOR_NOT, *t, {*std::move(child)});
+                    case ast::UnOp::Negative: // DuckDB's "-" has unary overloads
+                        return pe::ExprNode::Function("-", *t, {*std::move(child)});
+                    default:
+                        return absl::UnimplementedError("unary operator not implemented");
+                }
             },
             [&](const ast::Cast &c) -> absl::StatusOr<pe::ExprNode> {
                 auto child = translate_expr(*c.expr, pos);

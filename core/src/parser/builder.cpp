@@ -209,7 +209,74 @@ namespace plume_spark::parser {
         };
     }
 
-    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &) { return todo("Aggregate"); }
+    absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_aggregate(const ast::Aggregate &a) {
+        auto prev = build(*a.input);
+        if (!prev.ok()) return prev.status();
+
+        std::vector<pe::ExprNode> groups;
+        groups.reserve(a.keys.size());
+        for (const auto &k : a.keys) {
+            auto e = translate_expr(*k.expr, prev->pos);
+            if (!e.ok()) return e.status();
+            groups.push_back(*std::move(e));
+        }
+
+        std::vector<pexe::AggregateSpec> aggs;
+        aggs.reserve(a.aggs.size());
+        for (const auto &call : a.aggs) {
+            auto spec = translate_aggregate(call, prev->pos);
+            if (!spec.ok()) return spec.status();
+            aggs.push_back(*std::move(spec));
+        }
+
+        auto t = std::make_shared<pexe::AggregateTemplate>(std::move(aggs), std::move(groups));
+        const plume::Schema out = t->SchemaAfter(schema_of(prev->node));
+        auto cur = add_operator(prev->node, std::move(t), out);
+        if (!cur.ok()) return cur.status();
+
+        // output layout: first group keys, then aggs
+        std::map<ast::ColumnId, uint32_t> pos;
+        const auto num_keys = static_cast<uint32_t>(a.keys.size());
+        for (uint32_t i = 0; i < num_keys; i++) pos[a.keys[i].id] = i;
+        for (uint32_t j = 0; j < a.aggs.size(); j++) pos[a.aggs[j].id] = num_keys + j;
+
+        auto casted = cast_agg_outputs(*cur, a);
+        if (!casted.ok()) return casted.status();
+
+        return Built {
+            .node = *casted,
+            .pos = std::move(pos),
+        };
+    }
+
+    absl::StatusOr<pp::NodeId> PlumeBuilder::cast_agg_outputs(pp::NodeId node, const ast::Aggregate &a) {
+        const plume::Schema in = schema_of(node);
+        const size_t num_keys = a.keys.size();
+        if (in.columns.size() != num_keys + a.aggs.size()) {
+            return absl::InternalError("aggregate output layout mismatch");
+        }
+
+        auto proj = std::make_shared<pexe::ProjectionTemplate>();
+        plume::Schema out = in; // keeps the column names; fixes the types below
+        bool needed = false;
+        for (uint32_t i = 0; i < in.columns.size(); i++) {
+            const plume::ColumnType have = in.columns[i].type;
+            pe::ExprNode e = pe::ExprNode::Reference(i, have);
+            if (i >= num_keys) {
+                // DuckDB's result type may differ from Spark's (e.g. sum(int): HUGEINT vs BIGINT)
+                auto want = translate_col_type(a.aggs[i - num_keys].type);
+                if (!want.ok()) return want.status();
+                if (*want != have) {
+                    e = pe::ExprNode::Cast(std::move(e), *want, /*try_cast=*/false); // overflow -> error (like ANSI Spark)
+                    out.columns[i].type = *want;
+                    needed = true;
+                }
+            }
+            proj->projections.push_back(std::move(e));
+        }
+        if (!needed) return node;
+        return add_operator(node, std::move(proj), out);
+    }
 
     absl::StatusOr<PlumeBuilder::Built> PlumeBuilder::build_join(const ast::Join &) { return todo("Join"); }
 
