@@ -67,6 +67,9 @@ Booleans are `true`/`false` (any case). An invalid value makes queries fail with
 
 ## Building
 
-Requires vcpkg and CMake.
+Requires vcpkg, CMake and a Java runtime (11 or newer). Java runs ANTLR at build time to generate the Spark SQL
+parser from Spark's grammar in `core/grammar`; CMake downloads the ANTLR tool at configure time, or set
+`-DPLUME_SPARK_ANTLR_JAR=<path>` to an `antlr4-4.13.2-complete.jar` to build offline.
+`scripts/fetch_grammar.py` updates that grammar to another Spark version.
 
 Set the vcpkg toolchain file with -DCMAKE_TOOLCHAIN_FILE to build.
