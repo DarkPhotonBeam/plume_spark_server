@@ -4,6 +4,7 @@
 #include <absl/status/statusor.h>
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
+#include "plume_spark/sql/parser_options.hpp"
 
 #include "spark/connect/relations.pb.h"
 
@@ -23,9 +24,11 @@ namespace plume_spark {
 
     class AstBuilder {
     public:
-        // `fetcher_threads`: threads plume's resolver reads file metadata of read sources with
-        explicit AstBuilder(const size_t fetcher_threads = catalog::kDefaultFetcherThreads)
-            : fetcher_threads_(fetcher_threads) {}
+        // `fetcher_threads`: threads plume's resolver reads file metadata of read sources with;
+        // `sql_options`: how SQL relations (spark.sql()) are parsed
+        explicit AstBuilder(const size_t fetcher_threads = catalog::kDefaultFetcherThreads,
+                            sql::SqlParserOptions sql_options = {})
+            : fetcher_threads_(fetcher_threads), sql_options_(sql_options) {}
 
         [[nodiscard]] absl::StatusOr<ast::RelPtr> build(const ::spark::connect::Relation &root);
 
@@ -49,5 +52,6 @@ namespace plume_spark {
 
         uint64_t next_id_ = 0;
         size_t fetcher_threads_;
+        sql::SqlParserOptions sql_options_;
     };
 }

@@ -34,7 +34,11 @@ orders
     .show()
 ```
 
-Currently only a subset of the Spark Connect DataFrame API is supported and for spark.sql queries only the DuckDB SQL dialect used by Plume is supported.
+Currently only a subset of the Spark Connect DataFrame API is supported. `spark.sql()` takes Spark SQL, parsed with
+Spark's own grammar and resolved like a DataFrame plan, so it supports the same subset of expressions and
+operators: queries with SELECT, FROM (files as ``parquet.`path` `` or ``csv.`path` ``, joins, `range(n)`), WHERE,
+DISTINCT, ORDER BY, LIMIT and OFFSET. GROUP BY, set operations, subqueries and CTEs are not supported yet; set
+`plume.sql.dialect` to `duckdb` to run such queries in DuckDB's dialect, compiled by Plume directly.
 
 ## Configuration
 
@@ -44,6 +48,7 @@ Set with `spark.conf.set(key, value)`; settings are per session.
 |---|---|---|
 | `plume.dandelionUrl` | `http://localhost:8080` | Dandelion instance queries run on. |
 | `plume.fetcherThreads` | `10` | Threads used to fetch file metadata (footers, sizes) when resolving read sources. |
+| `plume.sql.dialect` | `spark` | SQL dialect of `spark.sql()`: `spark`, or `duckdb` for DuckDB's SQL compiled by Plume directly. |
 | `plume.converter.projectionPushdown` | `true` | Read only the columns a query needs. |
 | `plume.converter.filterPushdown` | `true` | Push filters into the reader so row groups can be pruned by statistics. |
 | `plume.converter.preAggregate` | `true` | Two-phase aggregation: a partial aggregate in the producing stage, then a final one. |

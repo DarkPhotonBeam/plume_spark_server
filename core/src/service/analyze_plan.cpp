@@ -100,7 +100,7 @@ namespace plume_spark {
                     if (!root.ok()) return root.status();
                     if (!cfg.ok()) return cfg.status();
                     std::vector<ast::OutputColumn> cols;
-                    if ((*root)->has_sql()) {
+                    if ((*root)->has_sql() && cfg->sql_dialect == SqlDialect::DuckDB) {
                         auto query = sql_query((*root)->sql());
                         if (!query.ok()) return query.status();
                         duckdb::DuckDB db(nullptr);
