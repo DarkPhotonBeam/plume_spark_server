@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-src = data('small.parquet')
+src = tpch("customer")
 emit(
 	spark.sql(f"""
-		SELECT order_id, amount * 2 AS doubled
+		SELECT c_custkey, c_acctbal * 2 AS doubled
 		FROM parquet.`{src}`
-		WHERE amount BETWEEN 50 AND 500 AND status <> 'cancelled'
-		ORDER BY amount DESC, order_id
+		WHERE c_acctbal BETWEEN 50 AND 500 AND c_mktsegment <> 'BUILDING'
+		ORDER BY c_acctbal DESC, c_custkey
 		LIMIT 10 OFFSET 2
 	""")
 )

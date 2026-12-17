@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # keys of different types (int vs bigint: the int side gets a cast key column)
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-o = spark.read.parquet(data("small.parquet"))
-c = spark.read.parquet(data("customers_small.parquet"))
-emit(c.join(o.select(F.col("order_id").alias("oid"), "amount"), c.customer_id == F.col("oid")).select("customer_id", "oid", "amount", "name"))
+p = spark.read.parquet(tpch("part"))
+s = spark.read.parquet(tpch("supplier"))
+emit(p.filter(p.p_partkey < 10000).join(s, p.p_size == s.s_suppkey).select("p_partkey", "p_size", "s_suppkey", "s_name"))

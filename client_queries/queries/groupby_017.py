@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # compare: ordered
 # dropDuplicates() without columns (like distinct())
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-df = spark.read.parquet(data("small.parquet"))
-emit(df.select("is_priority", "status").dropDuplicates().orderBy("status", "is_priority"))
+df = spark.read.parquet(tpch("orders"))
+emit(df.select("o_orderpriority", "o_orderstatus").dropDuplicates().orderBy("o_orderstatus", "o_orderpriority"))
