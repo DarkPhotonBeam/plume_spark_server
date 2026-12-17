@@ -12,6 +12,7 @@ find_package(spdlog CONFIG REQUIRED)
 find_package(absl CONFIG REQUIRED)
 
 add_subdirectory(proto)
+add_subdirectory(sql)
 add_subdirectory(core)
 add_subdirectory(server)
 

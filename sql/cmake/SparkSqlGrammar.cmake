@@ -1,4 +1,4 @@
-# Generates the C++ lexer and parser from Spark's SQL grammar (core/grammar, adapted from Spark by
+# Generates the C++ lexer and parser from Spark's SQL grammar (sql/grammar, adapted from Spark by
 # scripts/fetch_grammar.py) with ANTLR, and builds them with their hand-written base classes as the static library
 # plume_spark_sql_grammar. Needs Java at build time; the ANTLR tool jar is downloaded once at configure time.
 
@@ -30,7 +30,7 @@ else()
 endif()
 
 set(_grammar_dir ${CMAKE_CURRENT_SOURCE_DIR}/grammar)
-set(_support_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/sql/grammar_support)
+set(_support_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/grammar_support)
 set(_gen_dir ${CMAKE_CURRENT_BINARY_DIR}/sql_grammar)
 set(_gen_sources ${_gen_dir}/SqlBaseLexer.cpp ${_gen_dir}/SqlBaseParser.cpp)
 set(_gen_headers ${_gen_dir}/SqlBaseLexer.h ${_gen_dir}/SqlBaseParser.h)

@@ -1,7 +1,6 @@
 find_package(Parquet CONFIG REQUIRED)
 
 include(cmake/PlumeDeps.cmake)
-include(cmake/SparkSqlGrammar.cmake)   # -> plume_spark_sql_grammar
 
 add_library(plume_spark_core
         src/service.cpp
@@ -28,9 +27,6 @@ add_library(plume_spark_core
         src/types/coercion.cpp
         src/types/spark_types.cpp
         src/util/show_string.cpp
-        src/sql/parse_driver.cpp
-        src/sql/plan_builder.cpp
-        src/sql/literals.cpp
 )
 add_library(plume_spark::core ALIAS plume_spark_core)
 
@@ -38,8 +34,7 @@ target_include_directories(plume_spark_core
         PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
 
-target_link_libraries(plume_spark_core PUBLIC plume_spark::proto absl::status absl::statusor absl::strings absl::function_ref PRIVATE Arrow::arrow_static spdlog::spdlog Parquet::parquet_static plume cpr::cpr plume_spark_sql_grammar)
-add_dependencies(plume_spark_core plume_spark_sql_grammar_gen)   # generated parser headers before compiling
+target_link_libraries(plume_spark_core PUBLIC plume_spark::proto plume_spark::sql absl::status absl::statusor absl::strings absl::function_ref PRIVATE Arrow::arrow_static spdlog::spdlog Parquet::parquet_static plume cpr::cpr)
 
 # DuckDB's core_functions extension (avg, sum, ...) is statically linked but only usable once
 # registered; without it the SQL binder fails with "Scalar Function avg is not in the catalog".
