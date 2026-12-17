@@ -715,6 +715,43 @@ namespace plume_spark::sql {
             return r;
         }
 
+        // ---- common table expressions ----
+
+        // The CTEs in scope while a query is translated, one list per WITH, innermost last. Thread-local instead of
+        // a parameter of every function: a translation runs on one thread, and parse_query starts it empty.
+        struct CteDefinition {
+            std::string name;
+            Rel rel;
+        };
+        thread_local std::vector<std::vector<CteDefinition>> cte_scopes;
+
+        // a WITH clause: its definitions are in scope until it is destroyed
+        class CteScope {
+        public:
+            CteScope() { cte_scopes.emplace_back(); }
+            ~CteScope() { cte_scopes.pop_back(); }
+            CteScope(const CteScope &) = delete;
+            CteScope &operator=(const CteScope &) = delete;
+        };
+
+        // A table by name: the innermost CTE of that name (one-part names, case-insensitive), inlined like Spark
+        // inlines CTEs, as a subquery aliased with the CTE's name; otherwise a table for AstBuilder (a temporary
+        // view or a file). Each reference is resolved on its own, so a self-join of a CTE works.
+        Rel table_reference(const std::vector<std::string> &parts) {
+            if (parts.size() == 1) {
+                for (auto scope = cte_scopes.rbegin(); scope != cte_scopes.rend(); ++scope) {
+                    for (const auto &cte : *scope) {
+                        if (!absl::EqualsIgnoreCase(cte.name, parts[0])) continue;
+                        Rel r;
+                        *r.mutable_subquery_alias()->mutable_input() = cte.rel;
+                        r.mutable_subquery_alias()->set_alias(cte.name);
+                        return r;
+                    }
+                }
+            }
+            return named_table(parts);
+        }
+
         StatusOr<Rel> with_alias(Rel rel, P::TableAliasContext *ctx) {
             if (!ctx || !ctx->strictIdentifier()) return rel;
             if (ctx->identifierList()) return unsupported(ctx, "column aliases (t(a, b))");
@@ -767,7 +804,7 @@ namespace plume_spark::sql {
                 auto *id = ref->identifierReference();
                 if (!id->multipartIdentifier()) return unsupported(t, "IDENTIFIER(...) table names");
                 SQL_ASSIGN_OR_RETURN(auto parts, multipart_identifier(id->multipartIdentifier()));
-                return with_alias(named_table(parts), t->tableAlias());
+                return with_alias(table_reference(parts), t->tableAlias());
             }
             if (auto *q = dynamic_cast<P::AliasedQueryContext *>(ctx)) {
                 if (q->sample() || q->watermarkClause()) return unsupported(q, "this subquery clause");
@@ -988,7 +1025,7 @@ namespace plume_spark::sql {
             if (auto *t = dynamic_cast<P::TableContext *>(ctx)) {   // TABLE t
                 if (!t->identifierReference()->multipartIdentifier()) return unsupported(t, "IDENTIFIER(...) table names");
                 SQL_ASSIGN_OR_RETURN(auto parts, multipart_identifier(t->identifierReference()->multipartIdentifier()));
-                return Query{.rel = named_table(parts)};
+                return Query{.rel = table_reference(parts)};
             }
             if (dynamic_cast<P::FromStmtContext *>(ctx)) return unsupported(ctx, "FROM-first queries");
             return unsupported(ctx, "VALUES");
@@ -1098,7 +1135,26 @@ namespace plume_spark::sql {
         }
 
         StatusOr<Rel> query(P::QueryContext *ctx) {
-            if (ctx->ctes()) return unsupported(ctx->ctes(), "WITH (common table expressions)");
+            // WITH a AS (...), b AS (...): each definition may refer to the ones before it
+            std::optional<CteScope> scope;
+            if (auto *ctes = ctx->ctes()) {
+                if (ctes->RECURSIVE()) return unsupported(ctes, "WITH RECURSIVE");
+                scope.emplace();
+                for (auto *nq : ctes->namedQuery()) {
+                    SQL_ASSIGN_OR_RETURN(auto name, identifier(nq->name));
+                    if (nq->columnAliases) return unsupported(nq->columnAliases, "CTE column aliases (x(a, b) AS ...)");
+                    if (nq->MAX()) return unsupported(nq, "MAX RECURSION LEVEL");
+                    for (const auto &cte : cte_scopes.back()) {
+                        if (absl::EqualsIgnoreCase(cte.name, name)) {
+                            return absl::InvalidArgumentError(absl::StrCat(
+                                "[DUPLICATED_CTE_NAMES] CTE definition can't have duplicate names: `", name,
+                                "`. SQLSTATE: 42602 (", position(nq), ")"));
+                        }
+                    }
+                    SQL_ASSIGN_OR_RETURN(auto rel, query(nq->query()));
+                    cte_scopes.back().push_back({std::move(name), std::move(rel)});
+                }
+            }
             SQL_ASSIGN_OR_RETURN(auto term, query_term(ctx->queryTerm()));
             return query_organization(std::move(term), ctx->queryOrganization());
         }
@@ -1117,6 +1173,7 @@ namespace plume_spark::sql {
 
     absl::StatusOr<sc::Relation> parse_query(std::string_view sql, const SqlParserOptions &options) {
         try {
+            cte_scopes.clear();
             SQL_ASSIGN_OR_RETURN(auto parsed, parse_statement(sql, options));
             return statement(parsed->tree);
         } catch (const std::exception &e) {   // the runtime only throws for internal errors; keep them from callers
