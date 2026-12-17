@@ -24,6 +24,7 @@
 #include "plume_spark/ast/relation.hpp"
 #include "plume_spark/ast/expr_util.hpp"
 #include "plume_spark/util/casts.hpp"
+#include "plume_spark/sql/literals.hpp"
 #include "plume_spark/sql/parser.hpp"
 #include "plume_spark/sql_aggregate.pb.h"
 #include "plume_spark/types/coercion.hpp"
@@ -577,6 +578,36 @@ namespace plume_spark {
         return *common;
     }
 
+    // A comparison of a date with a string compares dates, like in Spark: the string is cast to a date. Only a
+    // string literal is cast, here and now (the casts Spark's stringToDate accepts: yyyy[-[m]m[-[d]d]], anything
+    // after a ' ' or 'T' following the day ignored); a string that isn't one fails like Spark's cast in ANSI mode.
+    // Other strings are rejected, since plume has no string to date cast.
+    static absl::Status cast_string_literal_to_date(ExprPtr &lhs, ExprPtr &rhs, const std::string_view op) {
+        for (auto [date, str] : {std::pair{&lhs, &rhs}, std::pair{&rhs, &lhs}}) {
+            if ((*date)->type.id() != TypeId::Date || (*str)->type.id() != TypeId::String) continue;
+            const auto *lit = std::get_if<Literal>(&(*str)->node);
+            if (lit == nullptr) {
+                return absl::UnimplementedError(absl::StrCat(
+                    "'", op, "' of a date with a string that isn't a literal is not implemented (no cast of strings "
+                    "to dates); compare with a date literal or a string literal"));
+            }
+            if (lit->is_null()) {
+                *str = expr(Literal{Value{}}, DataType::date(), true);
+                return absl::OkStatus();
+            }
+            const auto &text = std::get<std::string>(lit->value.v);
+            const auto days = sql::parse_date_literal(text);
+            if (!days.ok()) {
+                return absl::InvalidArgumentError(absl::StrCat(
+                    "[CAST_INVALID_INPUT] The value '", text, "' of the type \"STRING\" cannot be cast to \"DATE\" "
+                    "because it is malformed. SQLSTATE: 22018"));
+            }
+            *str = expr(Literal{Value{Date{*days}}}, DataType::date(), false);
+            return absl::OkStatus();
+        }
+        return absl::OkStatus();
+    }
+
     // Decimal + - * /, typed like Spark (decimal_result_type), with operands `dl` and `dr` as decimal_operand_type
     // gives them. Plume's decimal kernels (DuckDB's) compute on the result's storage width and expect their operands
     // cast the way DuckDB's binder casts them:
@@ -652,6 +683,38 @@ namespace plume_spark {
                 auto &uf = exp.unresolved_function();
                 auto &name = uf.function_name();
                 auto n_args = uf.arguments_size();
+                if (name == "in") {
+                    // value IN (v1, ..., vn) (Column.isin), like Spark's In: the value and the items share their
+                    // wider type. Built as value = v1 OR ... OR value = vn, which has In's null semantics: NULL if
+                    // nothing matches and the value or an item is NULL. An empty list is false, like Spark 4
+                    // (spark.sql.legacy.nullInEmptyListBehavior=false).
+                    if (n_args == 0) return absl::InvalidArgumentError("IN requires a value");
+                    std::vector<ExprPtr> args;
+                    args.reserve(n_args);
+                    for (const auto &a : uf.arguments()) {
+                        auto built = build_expr(a, scope);
+                        if (!built.ok()) return built.status();
+                        args.push_back(*std::move(built));
+                    }
+                    if (args.size() == 1) return expr(Literal{Value{false}}, dt::boolean(), false);
+                    std::vector<ExprPtr *> arg_ptrs;
+                    arg_ptrs.reserve(args.size());
+                    for (auto &a : args) arg_ptrs.push_back(&a);
+                    if (auto common = coerce_to_common(arg_ptrs, "IN"); !common.ok()) return common.status();
+                    ExprPtr out;
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        auto value = i + 1 == args.size() ? std::move(args[0]) : clone(*args[0]);
+                        const bool eq_nullable = value->nullable || args[i]->nullable;
+                        auto eq = expr(Binary{BinOp::Eq, std::move(value), std::move(args[i])}, dt::boolean(), eq_nullable);
+                        if (!out) {
+                            out = std::move(eq);
+                            continue;
+                        }
+                        const bool nullable = out->nullable || eq->nullable;
+                        out = expr(Binary{BinOp::Or, std::move(out), std::move(eq)}, dt::boolean(), nullable);
+                    }
+                    return out;
+                }
                 if (name == "coalesce") {
                     if (n_args == 0) return absl::InvalidArgumentError("coalesce requires at least one argument");
                     std::vector<ExprPtr> args;
@@ -712,6 +775,12 @@ namespace plume_spark {
                         if (lhs->type != dt::boolean() || rhs->type != dt::boolean()) {
                             return absl::InvalidArgumentError("type error: lhs or rhs of AND not of boolean type");
                         }
+                    } else if (name == "or") {
+                        op = BinOp::Or;
+                        rt = dt::boolean();
+                        if (lhs->type != dt::boolean() || rhs->type != dt::boolean()) {
+                            return absl::InvalidArgumentError("type error: lhs or rhs of OR not of boolean type");
+                        }
                     } else if (name == "<=" || name == "<" || name == ">=" || name == ">") {
                         op = name == "<=" ? BinOp::Lte : name == "<" ? BinOp::Lt : name == ">=" ? BinOp::Gte : BinOp::Gt;
                         rt = dt::boolean();
@@ -758,6 +827,7 @@ namespace plume_spark {
                         return absl::UnimplementedError(absl::StrCat("binop '", name, "' not implemented"));
                     }
 
+                    if (auto st = cast_string_literal_to_date(lhs, rhs, name); !st.ok()) return st;
                     ExprPtr *const operands[] = {&lhs, &rhs};
                     if (auto common = coerce_to_common(operands, absl::StrCat("'", name, "'")); !common.ok()) {
                         return common.status();

@@ -7,6 +7,7 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 
+#include "plume_spark/ast/format.hpp"
 #include "plume_spark/ast_builder.hpp"
 #include "plume_spark/session.hpp"
 #include "plume_spark/types/spark_types.hpp"
@@ -145,6 +146,54 @@ namespace plume_spark {
             EXPECT_TRUE(b.build(table).ok());
             AstBuilder after(catalog::kDefaultFetcherThreads, {}, sess.temp_views());
             EXPECT_TRUE(absl::StrContains(after.build(table).status().message(), "[TABLE_OR_VIEW_NOT_FOUND]"));
+        }
+
+        // a date compared with a string literal compares dates, like in Spark (TPC-H: l_shipdate >= '1994-01-01')
+        TEST(SqlAst, DateComparedWithStringLiteral) {
+            AstBuilder b;
+            const std::string dates = "WITH t AS (SELECT DATE '1994-03-01' AS d, 'x' AS s FROM range(1)) ";
+            for (const std::string where : {"d >= '1994-01-01'", "'1995-1-1' > d", "d = '1994-03-01 12:00:00'",
+                                            "d BETWEEN '1994' AND '1994-12-31'"}) {
+                auto ast = b.build(sql_relation(dates + "SELECT d FROM t WHERE " + where));
+                ASSERT_TRUE(ast.ok()) << where << ": " << ast.status();
+                EXPECT_EQ(output(**ast), "d:date") << where;
+            }
+            auto folded = b.build(sql_relation(dates + "SELECT d FROM t WHERE d >= '1994-01-01'"));
+            ASSERT_TRUE(folded.ok()) << folded.status();
+            EXPECT_TRUE(absl::StrContains(ast::format_relation(**folded), "DATE '1994-01-01'"))
+                << ast::format_relation(**folded);
+
+            auto malformed = b.build(sql_relation(dates + "SELECT d FROM t WHERE d >= '1994-13-01'"));
+            EXPECT_EQ(malformed.status().code(), absl::StatusCode::kInvalidArgument);
+            EXPECT_TRUE(absl::StrContains(malformed.status().message(), "[CAST_INVALID_INPUT]")) << malformed.status();
+
+            auto column = b.build(sql_relation(dates + "SELECT d FROM t WHERE d >= s"));
+            EXPECT_EQ(column.status().code(), absl::StatusCode::kUnimplemented) << column.status();
+        }
+
+        // OR and IN (Column.isin): IN is built as ORed equalities over the value and items' common type
+        TEST(SqlAst, OrAndIn) {
+            AstBuilder b;
+            const auto check = [&](const std::string &query, const std::string &expected) {
+                auto ast = b.build(sql_relation(query));
+                ASSERT_TRUE(ast.ok()) << query << ": " << ast.status();
+                EXPECT_EQ(output(**ast), expected) << query;
+            };
+            check("SELECT id = 1 OR id > 3 FROM range(5)", "((id = 1) OR (id > 3)):boolean");
+            check("SELECT id IN (1, 3) FROM range(5)", "(id IN (1, 3)):boolean");
+            check("SELECT id FROM range(5) WHERE id IN (1, 3) OR id NOT IN (2, 4, 0)", "id:bigint");
+            check("SELECT id FROM range(5) WHERE id IN (2)", "id:bigint");
+
+            auto in = b.build(sql_relation("SELECT id FROM range(5) WHERE id IN (1, 2.5D, 3)"));
+            ASSERT_TRUE(in.ok()) << in.status();
+            const std::string plan = ast::format_relation(**in);
+            EXPECT_TRUE(absl::StrContains(plan, " OR ")) << plan;
+            EXPECT_TRUE(absl::StrContains(plan, "2.5")) << plan;
+
+            auto not_boolean = b.build(sql_relation("SELECT id OR id = 1 FROM range(5)"));
+            EXPECT_TRUE(absl::StrContains(not_boolean.status().message(), "of OR not of boolean type")) << not_boolean.status();
+            auto no_common = b.build(sql_relation("SELECT id FROM range(5) WHERE id IN ('a', 1)"));
+            EXPECT_TRUE(absl::StrContains(no_common.status().message(), "no common type")) << no_common.status();
         }
 
         TEST(SqlAst, AggregateErrors) {

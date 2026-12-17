@@ -1,4 +1,4 @@
-#include "literals.hpp"
+#include "plume_spark/sql/literals.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/str_cat.h>

@@ -17,7 +17,7 @@
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_replace.h>
 
-#include "literals.hpp"
+#include "plume_spark/sql/literals.hpp"
 #include "parse_driver.hpp"
 #include "plume_spark/sql/parser.hpp"
 #include "plume_spark/sql_aggregate.pb.h"

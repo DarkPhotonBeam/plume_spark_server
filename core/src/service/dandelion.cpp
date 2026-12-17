@@ -18,8 +18,11 @@ namespace plume_spark {
             cpr::Header{{"Content-Type", "application/octet-stream"}},
             cpr::Timeout{timeout});
 
-        if (resp.error)                                   // transport error: connection refused, timeout, ...
-            return absl::UnavailableError("dandelion request failed: " + resp.error.message);
+        // Transport error: connection refused, timeout, ... Not UNAVAILABLE: Spark clients retry that with
+        // ReattachExecute, which isn't implemented, so they'd report an empty UNIMPLEMENTED instead of this message.
+        if (resp.error)
+            return absl::FailedPreconditionError("dandelion request to " + url + " failed: " + resp.error.message +
+                                                 " (check plume.dandelionUrl)");
         if (resp.status_code < 200 || resp.status_code >= 300)
             return absl::InternalError("dandelion returned HTTP " + std::to_string(resp.status_code) + ": " + resp.text);
 
