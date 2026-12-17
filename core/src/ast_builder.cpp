@@ -906,7 +906,29 @@ namespace plume_spark {
         }
         return absl::InvalidArgumentError(absl::StrCat(
             "[TABLE_OR_VIEW_NOT_FOUND] The table or view `", display(*parts),
-            "` cannot be found (only files can be read by name, as <format>.`<path>`). SQLSTATE: 42P01"));
+            "` cannot be found (there are temporary views and files, as <format>.`<path>`, but no catalog). "
+            "SQLSTATE: 42P01"));
+    }
+
+    // A temporary view is resolved where it is used, like a subquery aliased with its name, and with the views it
+    // was created with in scope for names in it.
+    std::optional<absl::StatusOr<RelPtr>> AstBuilder::build_temp_view(const sc::Read_NamedTable &nt,
+                                                                      const std::optional<int64_t> plan_id) {
+        if (!temp_views_) return std::nullopt;
+        const auto parts = parse_identifier(nt.unparsed_identifier());
+        if (!parts.ok() || parts->size() != 1) return std::nullopt;
+        const auto it = temp_views_->find(absl::AsciiStrToLower(parts->front()));
+        if (it == temp_views_->end()) return std::nullopt;
+
+        auto outer = temp_views_;   // keeps the view alive while its own scope is current
+        temp_views_ = it->second.scope;
+        sc::Relation aliased;
+        *aliased.mutable_subquery_alias()->mutable_input() = it->second.plan;
+        aliased.mutable_subquery_alias()->set_alias(parts->front());
+        auto built = build_rel(aliased);
+        temp_views_ = std::move(outer);
+        if (built.ok()) (*built)->plan_id = plan_id;
+        return built;
     }
 
     // Spark Connect LocalRelation: the client's data, inline as an Arrow IPC stream
@@ -1322,6 +1344,9 @@ namespace plume_spark {
         switch (rel.rel_type_case()) {
             case spark::connect::Relation::kRead:
             {
+                if (rel.read().has_named_table()) {
+                    if (auto view = build_temp_view(rel.read().named_table(), plan_id)) return *std::move(view);
+                }
                 auto ds = rel.read().has_named_table() ? get_named_table(rel.read().named_table(), fetcher_threads_)
                                                        : get_data_source(rel.read().data_source(), fetcher_threads_);
                 if (!ds.ok()) return ds.status();

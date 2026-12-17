@@ -79,3 +79,41 @@ namespace {
         EXPECT_EQ(config_from({{"plume.sql.dialect", "postgres"}}).status().code(), absl::StatusCode::kInvalidArgument);
     }
 }
+
+namespace {
+    TEST(CompileConfig, SqlParserOptions) {
+        const auto def = config_from();
+        ASSERT_TRUE(def.ok()) << def.status();
+        EXPECT_FALSE(def->sql_parser.sql_standard_keyword_behavior);
+        EXPECT_FALSE(def->sql_parser.double_quoted_identifiers);
+        EXPECT_FALSE(def->sql_parser.legacy_setops_precedence);
+
+        const auto ansi = config_from({{"spark.sql.ansi.enforceReservedKeywords", "true"},
+                                       {"spark.sql.ansi.doubleQuotedIdentifiers", "true"},
+                                       {"spark.sql.legacy.setopsPrecedence.enabled", "true"}});
+        ASSERT_TRUE(ansi.ok()) << ansi.status();
+        EXPECT_TRUE(ansi->sql_parser.sql_standard_keyword_behavior);
+        EXPECT_TRUE(ansi->sql_parser.double_quoted_identifiers);
+        EXPECT_TRUE(ansi->sql_parser.legacy_setops_precedence);
+
+        // reserved keywords and double-quoted identifiers need ANSI mode
+        const auto off = config_from({{"spark.sql.ansi.enabled", "false"},
+                                      {"spark.sql.ansi.enforceReservedKeywords", "true"},
+                                      {"spark.sql.ansi.doubleQuotedIdentifiers", "true"}});
+        ASSERT_TRUE(off.ok()) << off.status();
+        EXPECT_FALSE(off->sql_parser.sql_standard_keyword_behavior);
+        EXPECT_FALSE(off->sql_parser.double_quoted_identifiers);
+
+        EXPECT_EQ(config_from({{"spark.sql.ansi.enabled", "maybe"}}).status().code(), absl::StatusCode::kInvalidArgument);
+    }
+
+    TEST(CompileConfig, TempViewNames) {
+        using plume_spark::temp_view_name;
+        EXPECT_EQ(*temp_view_name("Orders"), "orders");
+        EXPECT_EQ(*temp_view_name("`My.View`"), "my.view");
+        EXPECT_EQ(*temp_view_name("`a``b`"), "a`b");
+        for (const char *bad : {"db.v", "", "`a`.b", "`open", "``", "a`b"}) {
+            EXPECT_EQ(temp_view_name(bad).status().code(), absl::StatusCode::kInvalidArgument) << bad;
+        }
+    }
+}

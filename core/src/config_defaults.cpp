@@ -23,6 +23,12 @@ namespace plume_spark {
                 {"spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled", "false"},
                 {"spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled", "false"},
                 {"spark.sql.execution.arrow.useLargeVarTypes", "false"},
+                // read by the SQL parser (values as in Spark 4)
+                {"spark.sql.ansi.enabled", "true"},
+                {"spark.sql.ansi.enforceReservedKeywords", "false"},
+                {"spark.sql.ansi.doubleQuotedIdentifiers", "false"},
+                {"spark.sql.legacy.setopsPrecedence.enabled", "false"},
+                {"spark.sql.legacy.exponentLiteralAsDecimal.enabled", "false"},
             };
             return m;
         }

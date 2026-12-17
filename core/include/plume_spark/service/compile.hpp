@@ -28,8 +28,13 @@ namespace plume_spark {
         plume::plan::PlannerConfig converter;                    // plume.converter.*
         size_t fetcher_threads = catalog::kDefaultFetcherThreads; // plume.fetcherThreads
         SqlDialect sql_dialect = SqlDialect::Spark;               // plume.sql.dialect: spark | duckdb
-        sql::SqlParserOptions sql_parser;                         // Spark's defaults
+        sql::SqlParserOptions sql_parser;                         // from spark.sql.ansi.* and spark.sql.legacy.*
+        std::shared_ptr<const TempViews> temp_views;              // the session's, when the config was made
     };
+
+    // The key a temporary view is stored under: its name, unquoted if in backticks, in lower case (names are
+    // case-insensitive). Like Spark, only single-part names: anything else is TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS.
+    absl::StatusOr<std::string> temp_view_name(std::string_view name);
 
     // Unset keys keep plume's defaults. A value that doesn't parse as the key's type is an InvalidArgument error.
     absl::StatusOr<CompileConfig> make_compile_config(const Session &sess);

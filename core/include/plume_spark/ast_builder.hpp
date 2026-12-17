@@ -5,6 +5,7 @@
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
 #include "plume_spark/sql/parser_options.hpp"
+#include "plume_spark/temp_views.hpp"
 
 #include "spark/connect/relations.pb.h"
 
@@ -29,10 +30,12 @@ namespace plume_spark {
     class AstBuilder {
     public:
         // `fetcher_threads`: threads plume's resolver reads file metadata of read sources with;
-        // `sql_options`: how SQL relations (spark.sql()) are parsed
+        // `sql_options`: how SQL relations (spark.sql()) are parsed;
+        // `temp_views`: the session's temporary views, which table names refer to (none if null)
         explicit AstBuilder(const size_t fetcher_threads = catalog::kDefaultFetcherThreads,
-                            sql::SqlParserOptions sql_options = {})
-            : fetcher_threads_(fetcher_threads), sql_options_(sql_options) {}
+                            sql::SqlParserOptions sql_options = {},
+                            std::shared_ptr<const TempViews> temp_views = nullptr)
+            : fetcher_threads_(fetcher_threads), sql_options_(sql_options), temp_views_(std::move(temp_views)) {}
 
         [[nodiscard]] absl::StatusOr<ast::RelPtr> build(const ::spark::connect::Relation &root);
 
@@ -52,6 +55,10 @@ namespace plume_spark {
         struct SqlAggregation;
         absl::StatusOr<ast::RelPtr> build_sql_aggregate(const plan::SqlAggregate &query, std::optional<int64_t> plan_id);
 
+        // the temporary view `nt` names, if it names one
+        std::optional<absl::StatusOr<ast::RelPtr>> build_temp_view(const ::spark::connect::Read_NamedTable &nt,
+                                                                   std::optional<int64_t> plan_id);
+
         absl::StatusOr<std::vector<ast::OutputColumn>> generate_columns(const catalog::DataSource &src);
 
         ast::ColumnId fresh_id() {
@@ -61,5 +68,6 @@ namespace plume_spark {
         uint64_t next_id_ = 0;
         size_t fetcher_threads_;
         sql::SqlParserOptions sql_options_;
+        std::shared_ptr<const TempViews> temp_views_;   // while a view is built: the views it was created with
     };
 }

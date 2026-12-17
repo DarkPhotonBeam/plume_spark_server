@@ -8,6 +8,7 @@
 #include <absl/strings/str_cat.h>
 
 #include "plume_spark/ast_builder.hpp"
+#include "plume_spark/session.hpp"
 #include "plume_spark/types/spark_types.hpp"
 
 // spark.sql() through AstBuilder: Relation{sql} is parsed (Spark SQL) and resolved like a DataFrame plan.
@@ -106,6 +107,44 @@ namespace plume_spark {
             // with DISTINCT the sort sees only the output, like in Spark
             auto distinct = b.build(sql_relation("SELECT DISTINCT id * 2 AS d FROM range(5) ORDER BY id"));
             EXPECT_TRUE(absl::StrContains(distinct.status().message(), "[UNRESOLVED_COLUMN]")) << distinct.status();
+        }
+
+        TEST(SqlAst, CommonTableExpressions) {
+            AstBuilder b;
+            // a self-join of a CTE: each reference is resolved apart
+            auto ast = b.build(sql_relation(
+                "WITH r AS (SELECT id FROM range(5)) SELECT a.id, b.id AS other FROM r a JOIN r b ON a.id = b.id + 1"));
+            ASSERT_TRUE(ast.ok()) << ast.status();
+            EXPECT_EQ(output(**ast), "id:bigint, other:bigint");
+        }
+
+        TEST(SqlAst, TemporaryViews) {
+            Session sess("user", "session", "server-session");
+            sc::Relation range;
+            range.mutable_range()->set_end(10);
+            range.mutable_range()->set_step(1);
+            ASSERT_TRUE(sess.create_temp_view("nums", range, /*replace=*/false));
+            EXPECT_FALSE(sess.create_temp_view("nums", range, /*replace=*/false));
+            // replaced by a view over the old one: it keeps the definition it was created with
+            ASSERT_TRUE(sess.create_temp_view("nums", sql_relation("SELECT id * 10 AS id FROM nums WHERE id < 3"),
+                                              /*replace=*/true));
+
+            AstBuilder b(catalog::kDefaultFetcherThreads, {}, sess.temp_views());
+            auto ast = b.build(sql_relation("SELECT nums.id AS n FROM Nums WHERE id > 5"));
+            ASSERT_TRUE(ast.ok()) << ast.status();
+            EXPECT_EQ(output(**ast), "n:bigint");
+
+            sc::Relation table;   // spark.table("nums")
+            table.mutable_read()->mutable_named_table()->set_unparsed_identifier("nums");
+            ast = b.build(table);
+            ASSERT_TRUE(ast.ok()) << ast.status();
+            EXPECT_EQ(output(**ast), "id:bigint");
+
+            // a later view does not change an earlier snapshot
+            ASSERT_TRUE(sess.drop_temp_view("nums"));
+            EXPECT_TRUE(b.build(table).ok());
+            AstBuilder after(catalog::kDefaultFetcherThreads, {}, sess.temp_views());
+            EXPECT_TRUE(absl::StrContains(after.build(table).status().message(), "[TABLE_OR_VIEW_NOT_FOUND]"));
         }
 
         TEST(SqlAst, AggregateErrors) {
