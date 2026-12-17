@@ -62,6 +62,12 @@ namespace plume_spark::parser {
             [](const float v) -> absl::StatusOr<duckdb::Value> { return duckdb::Value::FLOAT(v); },
             [](const double v) -> absl::StatusOr<duckdb::Value> { return duckdb::Value::DOUBLE(v); },
             [type](const ast::Decimal &v) -> absl::StatusOr<duckdb::Value> {
+                // DuckDB's hugeint overload is only for widths above 18 (stored as INT128); narrower decimals are
+                // stored as INT16/32/64, which the int64_t overload picks
+                constexpr uint8_t kMaxInt64Width = 18;
+                if (type.get_precision() <= kMaxInt64Width) {
+                    return duckdb::Value::DECIMAL(static_cast<int64_t>(v.unscaled), type.get_precision(), type.get_scale());
+                }
                 duckdb::hugeint_t h(absl::Int128High64(v.unscaled), absl::Int128Low64(v.unscaled));
                 return duckdb::Value::DECIMAL(h, type.get_precision(), type.get_scale());
             },
@@ -253,12 +259,14 @@ namespace plume_spark::parser {
                 case ast::AggFunc::Count:
                     return ct(plume::TypeId::INT64);
                 case ast::AggFunc::Sum:
-                    if (type->id == plume::TypeId::DECIMAL) return absl::UnimplementedError("sum of decimal not implemented");
+                    // DuckDB's decimal sum: DECIMAL(38, scale); cast_agg_outputs narrows it to Spark's type
+                    if (type->id == plume::TypeId::DECIMAL) return plume::ColumnType{plume::TypeId::DECIMAL, 38, type->decimal_scale};
                     if (is_integer_plume_type(type->id)) return ct(plume::TypeId::HUGEINT);
                     if (type->id == plume::TypeId::DOUBLE) return ct(plume::TypeId::DOUBLE);
                     return absl::InvalidArgumentError("unexpected type for sum agg func");
                 case ast::AggFunc::Avg:
-                    if (type->id == plume::TypeId::DECIMAL) return absl::UnimplementedError("avg of decimal not implemented");
+                    // DuckDB's decimal avg returns DOUBLE; cast_agg_outputs casts it to Spark's decimal(p + 4, s + 4)
+                    if (type->id == plume::TypeId::DECIMAL) return ct(plume::TypeId::DOUBLE);
                     if (is_numeric_plume_type(type->id)) return ct(plume::TypeId::DOUBLE);
                     return absl::InvalidArgumentError("unexpected type for avg agg func");
                 case ast::AggFunc::Min:

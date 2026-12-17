@@ -3,12 +3,15 @@
 #include <plume/catalog/parquet.hpp>
 #include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
+#include <absl/strings/numbers.h>
 #include <arrow/array/builder_primitive.h>
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/table.h>
 #include <map>
+#include <type_traits>
+#include <variant>
 
 #include "plume_spark/catalog/parquet.hpp"
 #include "plume_spark/ast/expression.hpp"
@@ -77,6 +80,115 @@ namespace plume_spark {
             return DataType::decimal(
                 static_cast<uint8_t>(std::min(p, kMaxDecimalPrecision)),
                 static_cast<uint8_t>(std::min(s, kMaxDecimalPrecision)) );
+        }
+
+        // Spark's DecimalType.adjustPrecisionScale (spark.sql.decimalOperations.allowPrecisionLoss, the default):
+        // a result wider than 38 digits keeps its integer digits and gives up scale, down to at least 6
+        DataType adjusted_decimal(const int p, const int s) {
+            if (p <= kMaxDecimalPrecision) return DataType::decimal(static_cast<uint8_t>(p), static_cast<uint8_t>(s));
+            constexpr int kMinAdjustedScale = 6;
+            const int int_digits = p - s;
+            const int scale = std::max(kMaxDecimalPrecision - int_digits, std::min(s, kMinAdjustedScale));
+            return DataType::decimal(static_cast<uint8_t>(kMaxDecimalPrecision), static_cast<uint8_t>(scale));
+        }
+
+        // the number of decimal digits of |v| (at least 1)
+        int decimal_digits(absl::uint128 v) {
+            int n = 1;
+            while (v >= 10) {
+                v /= 10;
+                n++;
+            }
+            return n;
+        }
+
+        absl::uint128 abs_value(const absl::int128 v) {
+            return v < 0 ? -static_cast<absl::uint128>(v) : static_cast<absl::uint128>(v);
+        }
+
+        // The decimal type an operand of decimal arithmetic takes (Spark's DecimalPrecision): a decimal keeps its
+        // type, an integral literal the fewest digits that hold it (spark.sql.legacy.literal.pickMinimumPrecision,
+        // the default), any other integral the decimal that holds its whole type. nullopt for non-decimal-able types.
+        std::optional<DataType> decimal_operand_type(const Expression &e) {
+            const TypeId id = e.type.id();
+            if (id == TypeId::Decimal) return e.type;
+            if (id != TypeId::Int8 && id != TypeId::Int16 && id != TypeId::Int32 && id != TypeId::Int64) return std::nullopt;
+            if (const auto *lit = std::get_if<Literal>(&e.node); lit != nullptr && !lit->is_null()) {
+                const absl::int128 v = std::visit([]<class T>(const T &x) -> absl::int128 {
+                    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) return x;
+                    else return 0;
+                }, lit->value.v);
+                return DataType::decimal(static_cast<uint8_t>(decimal_digits(abs_value(v))), 0);
+            }
+            return types::decimal_for(id);
+        }
+
+        // Spark's result type of decimal + - * / (BinaryArithmetic.resultDecimalType)
+        DataType decimal_result_type(const BinOp op, const DataType &a, const DataType &b) {
+            const int p1 = a.get_precision(), s1 = a.get_scale();
+            const int p2 = b.get_precision(), s2 = b.get_scale();
+            switch (op) {
+                case BinOp::Mul:
+                    return adjusted_decimal(p1 + p2 + 1, s1 + s2);
+                case BinOp::Div: {
+                    const int scale = std::max(6, s1 + p2 + 1);
+                    return adjusted_decimal(p1 - s1 + s2 + scale, scale);
+                }
+                default: { // Add, Sub
+                    const int scale = std::max(s1, s2);
+                    return adjusted_decimal(std::max(p1 - s1, p2 - s2) + scale + 1, scale);
+                }
+            }
+        }
+
+        // Parses a decimal literal's string ("0.05", "-7", "1E+3", "1.5e-7") into its unscaled value and scale;
+        // a negative scale (1E+3) is scaled out, as Spark does without spark.sql.legacy.allowNegativeScaleOfDecimal
+        absl::StatusOr<std::pair<absl::int128, int>> parse_decimal(std::string_view s) {
+            const std::string_view orig = s;
+            const auto bad = [&] { return absl::InvalidArgumentError(absl::StrCat("invalid decimal literal '", orig, "'")); };
+            bool negative = false;
+            if (!s.empty() && (s.front() == '-' || s.front() == '+')) {
+                negative = s.front() == '-';
+                s.remove_prefix(1);
+            }
+            absl::uint128 unscaled = 0;
+            int digits = 0, scale = 0;
+            bool any_digit = false, in_fraction = false;
+            while (!s.empty() && s.front() != 'e' && s.front() != 'E') {
+                const char c = s.front();
+                s.remove_prefix(1);
+                if (c == '.') {
+                    if (in_fraction) return bad();
+                    in_fraction = true;
+                    continue;
+                }
+                if (c < '0' || c > '9') return bad();
+                any_digit = true;
+                if (unscaled != 0 || c != '0') digits++;
+                if (digits > kMaxDecimalPrecision) {
+                    return absl::InvalidArgumentError(absl::StrCat("decimal literal '", orig, "' has more than 38 digits"));
+                }
+                unscaled = unscaled * 10 + static_cast<unsigned>(c - '0');
+                if (in_fraction) scale++;
+            }
+            if (!any_digit) return bad();
+            if (!s.empty()) { // exponent
+                s.remove_prefix(1);
+                int exp = 0;
+                if (!absl::SimpleAtoi(s, &exp) || exp < -100 || exp > 100) return bad();
+                scale -= exp;
+            }
+            for (; scale < 0; scale++) { // 1E+3 -> 1000, scale 0
+                if (++digits > kMaxDecimalPrecision) {
+                    return absl::InvalidArgumentError(absl::StrCat("decimal literal '", orig, "' has more than 38 digits"));
+                }
+                unscaled *= 10;
+            }
+            if (scale > kMaxDecimalPrecision) {
+                return absl::InvalidArgumentError(absl::StrCat("decimal literal '", orig, "' has a scale above 38"));
+            }
+            const auto v = static_cast<absl::int128>(unscaled);
+            return std::pair{negative ? -v : v, scale};
         }
 
         absl::StatusOr<DataType> agg_res_type(AggFunc f, const DataType *arg) {
@@ -260,8 +372,26 @@ namespace plume_spark {
                 break;
             case spark::connect::Expression_Literal::kDouble:
                 return lit_f64(lit.double_());
-            case spark::connect::Expression_Literal::kDecimal:
-                break;
+            case spark::connect::Expression_Literal::kDecimal: {
+                // typed like Spark's LiteralValueProtoConverter: the value's own precision and scale, widened to the
+                // declared ones (PySpark declares decimal(10,0) for every Decimal, so 0.05 becomes decimal(10,2))
+                const auto &d = lit.decimal();
+                auto parsed = parse_decimal(d.value());
+                if (!parsed.ok()) return parsed.status();
+                auto [unscaled, scale] = *parsed;
+                if (d.has_scale() && d.scale() > scale) {
+                    if (d.scale() > kMaxDecimalPrecision) return absl::InvalidArgumentError("decimal literal: scale above 38");
+                    for (; scale < d.scale(); scale++) unscaled *= 10;
+                }
+                int precision = std::max(decimal_digits(abs_value(unscaled)), scale);
+                if (d.has_precision()) precision = std::max(precision, d.precision());
+                if (precision > kMaxDecimalPrecision) {
+                    return absl::InvalidArgumentError(absl::StrCat("decimal literal '", d.value(), "' needs more than 38 digits"));
+                }
+                return expr(Literal{Value{Decimal{unscaled}}},
+                            DataType::decimal(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale)),
+                            /*nullable=*/false);
+            }
             case spark::connect::Expression_Literal::kString:
                 return lit_string(lit.string());
             case spark::connect::Expression_Literal::kDate: // days since the epoch
@@ -319,6 +449,59 @@ namespace plume_spark {
         return *common;
     }
 
+    // Decimal + - * /, typed like Spark (decimal_result_type), with operands `dl` and `dr` as decimal_operand_type
+    // gives them. Plume's decimal kernels (DuckDB's) compute on the result's storage width and expect their operands
+    // cast the way DuckDB's binder casts them:
+    //   + -  both operands at the result type (same scale)
+    //   *    each operand keeps its scale, at the result's width; the product's scale is the sum of both
+    //   /    no decimal kernel: divided as doubles, then cast to the result type (last digits may differ from Spark)
+    static absl::StatusOr<ExprPtr> build_decimal_arith(const BinOp op, const std::string_view name,
+                                                       ExprPtr lhs, const types::DataType &dl,
+                                                       ExprPtr rhs, const types::DataType &dr) {
+        using dt = types::DataType;
+        if (op == BinOp::Mod) {
+            return absl::UnimplementedError("'%' on decimals is not implemented");
+        }
+        const dt result = decimal_result_type(op, dl, dr);
+        lhs = cast_to(std::move(lhs), dl); // integral operands become decimals
+        rhs = cast_to(std::move(rhs), dr);
+        switch (op) {
+            case BinOp::Add:
+            case BinOp::Sub: {
+                // when the result was narrowed past 38 digits, the operands are rounded to its scale first, where
+                // Spark rounds the exact result
+                const bool nullable = lhs->nullable || rhs->nullable;
+                lhs = cast_to(std::move(lhs), result);
+                rhs = cast_to(std::move(rhs), result);
+                return expr(Binary{op, std::move(lhs), std::move(rhs)}, result, nullable);
+            }
+            case BinOp::Mul: {
+                // computed at the exact scale s1 + s2, then cast if Spark narrowed the result (precision above 38);
+                // there it can overflow where Spark, computing exactly, would not
+                const int scale = dl.get_scale() + dr.get_scale();
+                if (scale > kMaxDecimalPrecision) {
+                    return absl::UnimplementedError(absl::StrCat("decimal '", name, "': product scale ", scale, " above 38"));
+                }
+                const int width = std::min(dl.get_precision() + dr.get_precision() + 1, kMaxDecimalPrecision);
+                const dt exact = dt::decimal(static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
+                const bool nullable = lhs->nullable || rhs->nullable;
+                lhs = cast_to(std::move(lhs), dt::decimal(static_cast<uint8_t>(width), dl.get_scale()));
+                rhs = cast_to(std::move(rhs), dt::decimal(static_cast<uint8_t>(width), dr.get_scale()));
+                auto product = expr(Binary{op, std::move(lhs), std::move(rhs)}, exact, nullable);
+                return cast_to(std::move(product), result);
+            }
+            case BinOp::Div: {
+                // division by zero: Spark (ANSI) raises an error; here the double inf fails the cast to decimal
+                lhs = cast_to(std::move(lhs), dt::float64());
+                rhs = cast_to(std::move(rhs), dt::float64());
+                auto quotient = expr(Binary{op, std::move(lhs), std::move(rhs)}, dt::float64(), true);
+                return cast_to(std::move(quotient), result);
+            }
+            default:
+                return absl::InternalError("not a decimal arithmetic operator");
+        }
+    }
+
     absl::StatusOr<ExprPtr> AstBuilder::build_expr(const sc::Expression &exp, const Scope &scope) {
         switch (exp.expr_type_case()) {
             case spark::connect::Expression::kLiteral: {
@@ -374,10 +557,14 @@ namespace plume_spark {
                         if (!arg->type.is_numeric()) {
                             return absl::InvalidArgumentError("type error: argument of unary minus not numeric");
                         }
-                        if (arg->type.id() == types::TypeId::Decimal) {
-                            return absl::UnimplementedError("decimal unary minus is not implemented");
-                        }
                         dt type = arg->type;
+                        if (type.id() == types::TypeId::Decimal) {
+                            // as 0 - x: plume has no unary decimal kernel (its '-' kernels for decimals are binary);
+                            // same type as x, like Spark, and it cannot overflow
+                            const bool nullable = arg->nullable;
+                            auto zero = expr(Literal{Value{Decimal{0}}}, type, /*nullable=*/false);
+                            return expr(Binary{BinOp::Sub, std::move(zero), std::move(arg)}, std::move(type), nullable);
+                        }
                         const bool nullable = arg->nullable;
                         return expr(Unary{UnOp::Negative, std::move(arg)}, std::move(type), nullable);
                     }
@@ -415,13 +602,15 @@ namespace plume_spark {
                         if (!lhs->type.is_numeric() || !rhs->type.is_numeric()) {
                             return absl::UnimplementedError(absl::StrCat("'", name, "' on non-numeric types is not implemented"));
                         }
+                        if (lhs->type.id() == types::TypeId::Decimal || rhs->type.id() == types::TypeId::Decimal) {
+                            // a decimal with a decimal or an integral: decimal arithmetic (with a float: double, below)
+                            auto dl = decimal_operand_type(*lhs);
+                            auto dr = decimal_operand_type(*rhs);
+                            if (dl && dr) return build_decimal_arith(aop, name, std::move(lhs), *dl, std::move(rhs), *dr);
+                        }
                         ExprPtr *const arith_operands[] = {&lhs, &rhs};
                         auto common = coerce_to_common(arith_operands, absl::StrCat("'", name, "'"));
                         if (!common.ok()) return common.status();
-                        if (common->id() == types::TypeId::Decimal) {
-                            // Spark widens the precision and scale per operator; not modeled yet
-                            return absl::UnimplementedError(absl::StrCat("decimal arithmetic ('", name, "') is not implemented"));
-                        }
                         if (aop == BinOp::Mod && common->id() != types::TypeId::Float32 &&
                             common->id() != types::TypeId::Float64) {
                             // plume has no integer % kernel (DuckDB binds it only with a client context): the stage

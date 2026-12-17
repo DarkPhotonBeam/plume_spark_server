@@ -16,6 +16,10 @@ namespace plume_spark::types {
     // Returns nullopt when there is no implicit common type (e.g. string vs. int).
     std::optional<DataType> wider_type(const DataType &a, const DataType &b);
 
+    // The decimal that holds every value of an integral type (Spark's DecimalType.forType):
+    // int8 -> decimal(3,0), int16 -> decimal(5,0), int32 -> decimal(10,0), int64 -> decimal(20,0).
+    DataType decimal_for(TypeId id);
+
     // The wider type of all of them, folding from the left; nullopt if `types` is empty or any pair fails.
     std::optional<DataType> wider_type(std::span<const DataType> types);
 

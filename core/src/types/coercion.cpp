@@ -27,16 +27,6 @@ namespace plume_spark::types {
             return id == TypeId::Float32 || id == TypeId::Float64;
         }
 
-        // the decimal that holds every value of an integral type (Spark's DecimalType.forType)
-        DataType decimal_for(const TypeId id) {
-            switch (id) {
-                case TypeId::Int8: return DataType::decimal(3, 0);
-                case TypeId::Int16: return DataType::decimal(5, 0);
-                case TypeId::Int32: return DataType::decimal(10, 0);
-                default: return DataType::decimal(20, 0); // Int64
-            }
-        }
-
         // Spark's DecimalPrecision.widerDecimalType, bounded to precision 38
         DataType wider_decimal(const DataType &a, const DataType &b) {
             const int scale = std::max(a.get_scale(), b.get_scale());
@@ -47,6 +37,15 @@ namespace plume_spark::types {
 
         bool is_datetime(const TypeId id) {
             return id == TypeId::Date || id == TypeId::Timestamp || id == TypeId::TimestampNtz;
+        }
+    }
+
+    DataType decimal_for(const TypeId id) {
+        switch (id) {
+            case TypeId::Int8: return DataType::decimal(3, 0);
+            case TypeId::Int16: return DataType::decimal(5, 0);
+            case TypeId::Int32: return DataType::decimal(10, 0);
+            default: return DataType::decimal(20, 0); // Int64
         }
     }
 
