@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package plume_spark.plan;
+
+import "spark/connect/expressions.proto";
+import "spark/connect/relations.proto";
+
+// An aggregating SQL query block (SELECT ... GROUP BY ... HAVING ... ORDER BY), carried in Relation.extension from
+// the SQL translator to AstBuilder. It is Spark's unresolved logical Aggregate(grouping, select list), which Spark
+// Connect's Aggregate cannot express: that one outputs the grouping columns followed by the aggregates, while here
+// the output is the select list, whose expressions combine grouping expressions and aggregate functions freely, and
+// HAVING and ORDER BY may refer to aggregates and select aliases. AstBuilder resolves it after name resolution.
+message SqlAggregate {
+  spark.connect.Relation input = 1;                     // FROM and WHERE
+  repeated spark.connect.Expression grouping_expressions = 2;   // none: one group (a global aggregate)
+  repeated spark.connect.Expression select_expressions = 3;     // the output, possibly aliased
+  optional spark.connect.Expression having = 4;
+  repeated spark.connect.Expression.SortOrder order = 5;        // ORDER BY, when it can refer to the input
+}

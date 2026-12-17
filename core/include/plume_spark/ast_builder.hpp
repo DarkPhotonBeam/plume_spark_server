@@ -9,6 +9,10 @@
 #include "spark/connect/relations.pb.h"
 
 
+namespace plume_spark::plan {
+    class SqlAggregate;   // plume_spark/sql_aggregate.proto
+}
+
 namespace plume_spark {
 
 
@@ -43,6 +47,10 @@ namespace plume_spark {
         static absl::StatusOr<ast::ExprPtr> build_lit(const ::spark::connect::Expression_Literal &lit);
 
         absl::StatusOr<ast::AggCall> build_agg_expr(const ::spark::connect::Expression &exp, const Scope &scope);
+
+        // an aggregating SQL query block (SELECT ... GROUP BY ... HAVING ... ORDER BY), from the SQL translator
+        struct SqlAggregation;
+        absl::StatusOr<ast::RelPtr> build_sql_aggregate(const plan::SqlAggregate &query, std::optional<int64_t> plan_id);
 
         absl::StatusOr<std::vector<ast::OutputColumn>> generate_columns(const catalog::DataSource &src);
 

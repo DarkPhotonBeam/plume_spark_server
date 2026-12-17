@@ -38,6 +38,21 @@ namespace plume_spark::sql {
             return StrCat("filter { input { ", input, " } condition { ", condition, " } }");
         }
         std::string star() { return "unresolved_star {}"; }
+        std::string alias(std::string_view e, std::string_view name) {
+            return StrCat("alias { expr { ", e, R"( } name: ")", name, R"(" })");
+        }
+        // an aggregating query block: Relation.extension holding a SqlAggregate
+        std::string aggregate(std::string_view input, std::initializer_list<std::string> grouping,
+                              std::initializer_list<std::string> select, std::string_view rest = "") {
+            std::string s = StrCat("extension { [type.googleapis.com/plume_spark.plan.SqlAggregate] { input { ", input, " }");
+            for (const auto &g : grouping) absl::StrAppend(&s, " grouping_expressions { ", g, " }");
+            for (const auto &e : select) absl::StrAppend(&s, " select_expressions { ", e, " }");
+            return StrCat(s, " ", rest, " } }");
+        }
+        std::string order(std::string_view e, bool desc = false) {
+            return StrCat("order { child { ", e, " } direction: ", desc ? "SORT_DIRECTION_DESCENDING" : "SORT_DIRECTION_ASCENDING",
+                          " null_ordering: ", desc ? "SORT_NULLS_LAST" : "SORT_NULLS_FIRST", " }");
+        }
 
         // ---- checks ----
 
@@ -177,6 +192,63 @@ namespace plume_spark::sql {
 
         TEST(SqlPlan, TableStatement) { expect_plan("TABLE t", T("t")); }
 
+        // ---- aggregation ----
+
+        TEST(SqlAggregate, GroupBy) {
+            expect_plan("SELECT a, sum(b) AS s FROM t WHERE c > 0 GROUP BY a",
+                        aggregate(filter(T("t"), F(">", {A("c"), I(0)})), {A("a")}, {A("a"), alias(F("sum", {A("b")}), "s")}));
+            expect_plan("SELECT count(*), max(b) FROM t",   // aggregate functions without GROUP BY: one group
+                        aggregate(T("t"), {}, {F("count", {I(1)}), F("max", {A("b")})}));
+            expect_plan("SELECT a FROM t GROUP BY a, b", aggregate(T("t"), {A("a"), A("b")}, {A("a")}));
+            expect_plan("SELECT count(DISTINCT a) FROM t", aggregate(T("t"), {}, {F("count", {A("a")}, true)}));
+        }
+
+        TEST(SqlAggregate, Having) {
+            expect_plan("SELECT a FROM t GROUP BY a HAVING count(*) > 1",
+                        aggregate(T("t"), {A("a")}, {A("a")}, StrCat("having { ", F(">", {F("count", {I(1)}), I(1)}), " }")));
+            expect_plan("SELECT sum(a) FROM t HAVING sum(a) > 0",   // HAVING alone aggregates too
+                        aggregate(T("t"), {}, {F("sum", {A("a")})}, StrCat("having { ", F(">", {F("sum", {A("a")}), I(0)}), " }")));
+        }
+
+        TEST(SqlAggregate, GroupByPositionAndAll) {
+            expect_plan("SELECT a + 1, sum(b) FROM t GROUP BY 1",
+                        aggregate(T("t"), {F("+", {A("a"), I(1)})}, {F("+", {A("a"), I(1)}), F("sum", {A("b")})}));
+            expect_plan("SELECT a AS x, b, sum(c) FROM t GROUP BY ALL",
+                        aggregate(T("t"), {A("a"), A("b")}, {alias(A("a"), "x"), A("b"), F("sum", {A("c")})}));
+            // a name is kept as written: AstBuilder resolves it as a column, else as a select alias
+            expect_plan("SELECT a + 1 AS k, count(*) FROM t GROUP BY k",
+                        aggregate(T("t"), {A("k")}, {alias(F("+", {A("a"), I(1)}), "k"), F("count", {I(1)})}));
+            expect_error("SELECT a, sum(b) FROM t GROUP BY 2", absl::StatusCode::kInvalidArgument, "[GROUP_BY_POS_AGGREGATE]");
+            expect_error("SELECT a FROM t GROUP BY 3", absl::StatusCode::kInvalidArgument, "[GROUP_BY_POS_OUT_OF_RANGE]");
+            expect_error("SELECT a FROM t GROUP BY ROLLUP(a)", absl::StatusCode::kUnimplemented, "ROLLUP");
+            expect_error("SELECT a FROM t GROUP BY a WITH CUBE", absl::StatusCode::kUnimplemented, "ROLLUP, CUBE");
+        }
+
+        TEST(SqlAggregate, OrderBy) {
+            // into the aggregate, which can sort by what it does not output
+            expect_plan("SELECT a FROM t GROUP BY a ORDER BY sum(b) DESC LIMIT 3",
+                        StrCat("limit { input { ", aggregate(T("t"), {A("a")}, {A("a")}, order(F("sum", {A("b")}), true)),
+                               " } limit: 3 }"));
+            // a position: the item's expression
+            expect_plan("SELECT a, sum(b) AS s FROM t GROUP BY a ORDER BY 2",
+                        aggregate(T("t"), {A("a")}, {A("a"), alias(F("sum", {A("b")}), "s")}, order(F("sum", {A("b")}))));
+            // with DISTINCT, ORDER BY sees the output only: above it
+            expect_plan("SELECT DISTINCT a, count(*) AS c FROM t GROUP BY a ORDER BY c",
+                        StrCat("sort { input { deduplicate { input { ",
+                               aggregate(T("t"), {A("a")}, {A("a"), alias(F("count", {I(1)}), "c")}),
+                               " } all_columns_as_keys: true } } ", order(A("c")), " is_global: true }"));
+        }
+
+        TEST(SqlAggregate, InSetOperationsAndSubqueries) {
+            const auto count = [](std::string_view table) { return aggregate(T(table), {}, {F("count", {I(1)})}); };
+            expect_plan("SELECT count(*) FROM t UNION ALL SELECT count(*) FROM u",
+                        StrCat("set_op { left_input { ", count("t"), " } right_input { ", count("u"),
+                               " } set_op_type: SET_OP_TYPE_UNION is_all: true }"));
+            expect_plan("SELECT n FROM (SELECT count(*) AS n FROM t) s",
+                        project(StrCat("subquery_alias { input { ", aggregate(T("t"), {}, {alias(F("count", {I(1)}), "n")}),
+                                       R"( } alias: "s" })"), {A("n")}));
+        }
+
         // ---- expressions ----
 
         TEST(SqlExpr, NumericLiterals) {   // typed like Spark's parser
@@ -281,9 +353,6 @@ namespace plume_spark::sql {
 
         TEST(SqlPlan, Unsupported) {
             const auto code = absl::StatusCode::kUnimplemented;
-            expect_error("SELECT a, count(*) FROM t GROUP BY a", code, "GROUP BY");
-            expect_error("SELECT sum(a) FROM t", code, "aggregate functions");
-            expect_error("SELECT a FROM t HAVING a > 1", code, "HAVING");
             expect_error("WITH x AS (SELECT 1) SELECT * FROM x", code, "WITH");
             expect_error("SELECT (SELECT 1)", code, "scalar subqueries");
             expect_error("SELECT * FROM VALUES (1), (2)", code, "VALUES");
