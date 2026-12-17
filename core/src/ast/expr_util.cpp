@@ -1,5 +1,7 @@
 #include "plume_spark/ast/expr_util.hpp"
 
+#include <algorithm>
+
 #include "plume_spark/util/casts.hpp"
 
 namespace plume_spark::ast {
@@ -57,6 +59,43 @@ namespace plume_spark::ast {
             },
         };
         return std::make_unique<Expression>(Expression{e.type, e.nullable, std::visit(visitor, e.node)});
+    }
+
+    namespace {
+        bool equal_values(const Value &a, const Value &b) {
+            if (a.v.index() != b.v.index()) return false;
+            auto visitor = util::overloaded{
+                [](const std::monostate &, const std::monostate &) { return true; },
+                [](const Decimal &x, const Decimal &y) { return x.unscaled == y.unscaled; },
+                [](const Bytes &x, const Bytes &y) { return x.data == y.data; },
+                [](const Date &x, const Date &y) { return x.days == y.days; },
+                [](const Timestamp &x, const Timestamp &y) { return x.micros == y.micros; },
+                [](const ListValue &x, const ListValue &y) {
+                    return std::ranges::equal(x.items, y.items, equal_values);
+                },
+                []<class T>(const T &x, const T &y) { return x == y; },
+                [](const auto &, const auto &) { return false; },   // different alternatives: excluded above
+            };
+            return std::visit(visitor, a.v, b.v);
+        }
+    }
+
+    bool equal(const Expression &a, const Expression &b) {
+        if (a.node.index() != b.node.index() || a.type != b.type || a.nullable != b.nullable) return false;
+        auto visitor = util::overloaded{
+            [](const Unary &x, const Unary &y) { return x.op == y.op && equal(*x.expr, *y.expr); },
+            [](const Binary &x, const Binary &y) {
+                return x.op == y.op && equal(*x.lhs, *y.lhs) && equal(*x.rhs, *y.rhs);
+            },
+            [](const Reference &x, const Reference &y) { return x.id == y.id; },
+            [](const Literal &x, const Literal &y) { return equal_values(x.value, y.value); },
+            [](const Cast &x, const Cast &y) { return equal(*x.expr, *y.expr); },
+            [](const Coalesce &x, const Coalesce &y) {
+                return std::ranges::equal(x.args, y.args, [](const ExprPtr &l, const ExprPtr &r) { return equal(*l, *r); });
+            },
+            [](const auto &, const auto &) { return false; },
+        };
+        return std::visit(visitor, a.node, b.node);
     }
 
     ExprPtr make_and(std::vector<ExprPtr> conjuncts) {

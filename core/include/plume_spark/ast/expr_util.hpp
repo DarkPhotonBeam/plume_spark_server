@@ -17,6 +17,9 @@ namespace plume_spark::ast {
 
     ExprPtr clone(const Expression &e);
 
+    // structural equality: same nodes, operators, column ids, literal values and types
+    bool equal(const Expression &a, const Expression &b);
+
     // AND of the conjuncts, left-deep; null if there are none
     ExprPtr make_and(std::vector<ExprPtr> conjuncts);
 

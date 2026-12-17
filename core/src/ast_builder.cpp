@@ -9,6 +9,12 @@
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/table.h>
+#include <absl/strings/str_join.h>
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <map>
 #include <type_traits>
 #include <variant>
@@ -16,7 +22,10 @@
 #include "plume_spark/catalog/parquet.hpp"
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
+#include "plume_spark/ast/expr_util.hpp"
+#include "plume_spark/util/casts.hpp"
 #include "plume_spark/sql/parser.hpp"
+#include "plume_spark/sql_aggregate.pb.h"
 #include "plume_spark/types/coercion.hpp"
 
 namespace plume_spark {
@@ -75,6 +84,18 @@ namespace plume_spark {
         bool is_count_star(const sc::Expression &arg) {
             if (arg.has_unresolved_star()) return true;
             return arg.has_literal() && !arg.literal().has_null();
+        }
+
+        // whether `e` calls an aggregate function
+        bool contains_aggregate_call(const sc::Expression &e) {
+            switch (e.expr_type_case()) {
+                case sc::Expression::kUnresolvedFunction:
+                    if (agg_func_from_name(e.unresolved_function().function_name())) return true;
+                    return std::ranges::any_of(e.unresolved_function().arguments(), contains_aggregate_call);
+                case sc::Expression::kAlias: return contains_aggregate_call(e.alias().expr());
+                case sc::Expression::kCast: return contains_aggregate_call(e.cast().expr());
+                default: return false;
+            }
         }
 
         DataType bounded_decimal(int p, int s) {
@@ -257,6 +278,112 @@ namespace plume_spark {
         }
 
         std::string display(std::span<const std::string> parts) { return absl::StrJoin(parts, "."); }
+
+        // Java's Double.toString / Float.toString, which Spark names numeric literals with: 1.0, 0.5, 1.0E20
+        template <class F>
+        std::string java_float_string(const F v) {
+            if (std::isnan(v)) return "NaN";
+            if (std::isinf(v)) return v > 0 ? "Infinity" : "-Infinity";
+            char buf[64];
+            const F a = std::abs(v);
+            if (a == 0 || (a >= F(1e-3) && a < F(1e7))) {
+                const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::fixed);
+                std::string out(buf, r.ptr);
+                if (out.find('.') == std::string::npos) out += ".0";
+                return out;
+            }
+            const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);   // 1.5e+20
+            const std::string sci(buf, r.ptr);
+            const size_t e = sci.find('e');
+            std::string mantissa = sci.substr(0, e);
+            if (mantissa.find('.') == std::string::npos) mantissa += ".0";
+            std::string exponent = sci.substr(e + 1);
+            const bool negative = exponent[0] == '-';
+            exponent.erase(0, 1);   // the sign
+            exponent.erase(0, std::min(exponent.find_first_not_of('0'), exponent.size() - 1));
+            return absl::StrCat(mantissa, "E", negative ? "-" : "", exponent);
+        }
+
+        std::string literal_name(const sc::Expression_Literal &l) {
+            using L = sc::Expression_Literal;
+            switch (l.literal_type_case()) {
+                case L::kNull: return "NULL";
+                case L::kBoolean: return l.boolean() ? "true" : "false";
+                case L::kByte: return absl::StrCat(l.byte());
+                case L::kShort: return absl::StrCat(l.short_());
+                case L::kInteger: return absl::StrCat(l.integer());
+                case L::kLong: return absl::StrCat(l.long_());
+                case L::kFloat: return java_float_string(l.float_());
+                case L::kDouble: return java_float_string(l.double_());
+                case L::kDecimal: return l.decimal().value();
+                case L::kString: return l.string();
+                case L::kDate: {
+                    const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::days{l.date()}}};
+                    char buf[32];
+                    std::snprintf(buf, sizeof buf, "DATE '%04d-%02u-%02u'", static_cast<int>(ymd.year()),
+                                  static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+                    return buf;
+                }
+                default: return "literal";
+            }
+        }
+
+        std::string sql_name(const sc::Expression &e);
+
+        std::string function_sql_name(const sc::Expression_UnresolvedFunction &f) {
+            const std::string &n = f.function_name();
+            std::vector<std::string> args;
+            for (const auto &a : f.arguments()) args.push_back(sql_name(a));
+            static const std::map<std::string_view, std::string_view> kInfix = {
+                {"==", "="}, {"<=>", "<=>"}, {"<", "<"}, {"<=", "<="}, {">", ">"}, {">=", ">="}, {"+", "+"},
+                {"-", "-"}, {"*", "*"}, {"/", "/"}, {"%", "%"}, {"div", "div"}, {"and", "AND"}, {"or", "OR"},
+                {"&", "&"}, {"|", "|"}, {"^", "^"},
+            };
+            if (const auto it = kInfix.find(n); it != kInfix.end() && args.size() == 2) {
+                return absl::StrCat("(", args[0], " ", it->second, " ", args[1], ")");
+            }
+            if (args.size() == 1) {
+                if (n == "not") return absl::StrCat("(NOT ", args[0], ")");
+                if (n == "negative") return absl::StrCat("(- ", args[0], ")");
+                if (n == "positive") return absl::StrCat("(+ ", args[0], ")");
+                if (n == "isnull") return absl::StrCat("(", args[0], " IS NULL)");
+                if (n == "isnotnull") return absl::StrCat("(", args[0], " IS NOT NULL)");
+            }
+            if (n == "in" && !args.empty()) {
+                return absl::StrCat("(", args[0], " IN (", absl::StrJoin(args.begin() + 1, args.end(), ", "), "))");
+            }
+            if (n == "when") {
+                std::string out = "CASE";
+                size_t i = 0;
+                for (; i + 1 < args.size(); i += 2) absl::StrAppend(&out, " WHEN ", args[i], " THEN ", args[i + 1]);
+                if (i < args.size()) absl::StrAppend(&out, " ELSE ", args[i]);
+                return out + " END";
+            }
+            return absl::StrCat(n, "(", f.is_distinct() ? "DISTINCT " : "", absl::StrJoin(args, ", "), ")");
+        }
+
+        // The name Spark gives an unaliased expression (toPrettySQL): columns by their name, literals by their
+        // value, operators infix and parenthesized, e.g. "(a + 1)", "sum(price)", "count(1)".
+        std::string sql_name(const sc::Expression &e) {
+            switch (e.expr_type_case()) {
+                case sc::Expression::kLiteral: return literal_name(e.literal());
+                case sc::Expression::kUnresolvedAttribute: {
+                    const auto parts = parse_identifier(e.unresolved_attribute().unparsed_identifier());
+                    return parts.ok() ? parts->back() : e.unresolved_attribute().unparsed_identifier();
+                }
+                case sc::Expression::kUnresolvedFunction: return function_sql_name(e.unresolved_function());
+                case sc::Expression::kAlias:
+                    return e.alias().name_size() == 1 ? e.alias().name(0) : sql_name(e.alias().expr());
+                case sc::Expression::kCast: {
+                    std::string type = e.cast().has_type_str() ? absl::AsciiStrToUpper(e.cast().type_str()) : "?";
+                    std::erase(type, ' ');
+                    return absl::StrCat("CAST(", sql_name(e.cast().expr()), " AS ", type, ")");
+                }
+                case sc::Expression::kUnresolvedStar:
+                    return e.unresolved_star().has_unparsed_target() ? e.unresolved_star().unparsed_target() : "*";
+                default: return "expr";
+            }
+        }
 
         // Only `name` and `qualifier.name` are supported (no struct fields, no catalog.db.table qualifiers).
         absl::Status check_parts(std::span<const std::string> parts) {
@@ -818,6 +945,275 @@ namespace plume_spark {
         return absl::NotFoundError("column not found");
     }
 
+    static absl::StatusOr<std::pair<SortDir, NullOrder>> sort_spec(const sc::Expression::SortOrder &s) {
+        SortDir dir;
+        switch (s.direction()) {
+            case sc::Expression::SortOrder::SORT_DIRECTION_ASCENDING: dir = SortDir::Asc; break;
+            case sc::Expression::SortOrder::SORT_DIRECTION_DESCENDING: dir = SortDir::Desc; break;
+            default: return absl::InvalidArgumentError("unexpected sort direction");
+        }
+        switch (s.null_ordering()) {
+            case sc::Expression::SortOrder::SORT_NULLS_FIRST: return std::pair{dir, NullOrder::First};
+            case sc::Expression::SortOrder::SORT_NULLS_LAST: return std::pair{dir, NullOrder::Last};
+            default: return absl::InvalidArgumentError("unexpected null ordering");
+        }
+    }
+
+    // The state of resolving a SqlAggregate, as Spark's analyzer resolves Aggregate(grouping, select list): every
+    // expression above the aggregate (select list, HAVING, ORDER BY) is built over its input, then aggregate calls
+    // become their results and subexpressions equal to a grouping expression its key. A column left over is neither
+    // grouped nor aggregated: an error.
+    struct AstBuilder::SqlAggregation {
+        AstBuilder &builder;
+        const plan::SqlAggregate &query;
+        std::vector<OutputColumn> input_cols;
+        const Relation *inputs[1];
+        std::vector<NamedExpr> keys;
+        std::vector<AggCall> aggs;
+        std::vector<OutputColumn> agg_cols;   // the aggregates as columns named agg#i, for expressions over them
+        std::vector<std::pair<std::string, const sc::Expression *>> aliases;   // of the select list
+
+        [[nodiscard]] Scope input_scope() const { return Scope{.cols = input_cols, .inputs = inputs}; }
+
+        // the aliased expression, if `e` is a bare name that is a select alias and no input column
+        // (spark.sql.groupByAliases; HAVING and ORDER BY can refer to aliases too)
+        [[nodiscard]] const sc::Expression *alias_for(const sc::Expression &e) const {
+            if (!e.has_unresolved_attribute() || e.unresolved_attribute().has_plan_id()) return nullptr;
+            const auto parts = parse_identifier(e.unresolved_attribute().unparsed_identifier());
+            if (!parts.ok() || parts->size() != 1 || input_scope().lookup(*parts).ok()) return nullptr;
+            for (const auto &[name, aliased] : aliases) {
+                if (absl::EqualsIgnoreCase(name, (*parts)[0])) return aliased;
+            }
+            return nullptr;
+        }
+
+        void inline_aliases(sc::Expression &e) const {
+            if (const auto *aliased = alias_for(e)) {
+                e = *aliased;
+                return;
+            }
+            if (e.has_unresolved_function()) {
+                for (auto &a : *e.mutable_unresolved_function()->mutable_arguments()) inline_aliases(a);
+            } else if (e.has_cast()) {
+                inline_aliases(*e.mutable_cast()->mutable_expr());
+            }
+        }
+
+        static bool same_call(const AggCall &a, const AggCall &b) {
+            return a.func == b.func && a.distinct == b.distinct &&
+                   std::ranges::equal(a.args, b.args, [](const ExprPtr &x, const ExprPtr &y) { return ast::equal(*x, *y); });
+        }
+
+        // replaces each aggregate call in `e` by the column of its result, adding it to `aggs` (once)
+        absl::Status hoist_aggregates(sc::Expression &e) {
+            if (e.has_unresolved_function() && agg_func_from_name(e.unresolved_function().function_name())) {
+                auto call = builder.build_agg_expr(e, input_scope());
+                if (!call.ok()) return call.status();
+                call->name = sql_name(e);
+                size_t i = 0;
+                while (i < aggs.size() && !same_call(aggs[i], *call)) ++i;
+                if (i == aggs.size()) {
+                    agg_cols.push_back(OutputColumn{.id = call->id, .name = absl::StrCat("agg#", i),
+                                                    .type = call->type, .nullable = call->nullable});
+                    aggs.push_back(*std::move(call));
+                }
+                e.Clear();
+                e.mutable_unresolved_attribute()->set_unparsed_identifier(absl::StrCat("`agg#", i, "`"));
+                return absl::OkStatus();
+            }
+            if (e.has_unresolved_function()) {
+                for (auto &a : *e.mutable_unresolved_function()->mutable_arguments()) {
+                    if (auto st = hoist_aggregates(a); !st.ok()) return st;
+                }
+            } else if (e.has_cast()) {
+                return hoist_aggregates(*e.mutable_cast()->mutable_expr());
+            } else if (e.has_alias()) {
+                return hoist_aggregates(*e.mutable_alias()->mutable_expr());
+            }
+            return absl::OkStatus();
+        }
+
+        [[nodiscard]] absl::Status not_grouped(const ColumnId id) const {
+            if (query.grouping_expressions().empty()) {
+                return absl::InvalidArgumentError(
+                    "[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or turn it into the "
+                    "window functions using OVER clauses. SQLSTATE: 42803");
+            }
+            std::string name = "?";
+            for (const auto &c : input_cols) if (c.id == id) name = c.name;
+            return absl::InvalidArgumentError(absl::StrCat(
+                "[MISSING_AGGREGATION] The non-aggregating expression \"", name, "\" is based on columns which are not "
+                "participating in the GROUP BY clause. Add the columns or the expression to the GROUP BY, aggregate the "
+                "expression, or use \"any_value(", name, ")\" if you do not care which of the values within a group is "
+                "returned. SQLSTATE: 42803"));
+        }
+
+        // replaces subexpressions equal to a grouping expression by its key; other columns must be aggregates
+        [[nodiscard]] absl::Status ground(ExprPtr &x) const {
+            for (const auto &k : keys) {
+                if (ast::equal(*x, *k.expr)) {
+                    x = expr(Reference{k.id}, k.expr->type, k.expr->nullable);
+                    return absl::OkStatus();
+                }
+            }
+            auto visitor = util::overloaded{
+                [&](Reference &r) {
+                    const bool aggregated = std::ranges::any_of(aggs, [&](const AggCall &a) { return a.id == r.id; });
+                    return aggregated ? absl::OkStatus() : not_grouped(r.id);
+                },
+                [](Literal &) { return absl::OkStatus(); },
+                [&](Unary &u) { return ground(u.expr); },
+                [&](Binary &b) {
+                    auto st = ground(b.lhs);
+                    return st.ok() ? ground(b.rhs) : st;
+                },
+                [&](Cast &c) { return ground(c.expr); },
+                [&](Coalesce &c) {
+                    for (auto &a : c.args) {
+                        if (auto st = ground(a); !st.ok()) return st;
+                    }
+                    return absl::OkStatus();
+                },
+            };
+            return std::visit(visitor, x->node);
+        }
+
+        // `e` as an expression over the aggregate's output
+        absl::StatusOr<ExprPtr> build(sc::Expression e) {
+            if (auto st = hoist_aggregates(e); !st.ok()) return st;
+            std::vector<OutputColumn> cols = input_cols;
+            cols.insert(cols.end(), agg_cols.begin(), agg_cols.end());
+            auto built = builder.build_expr(e, Scope{.cols = cols, .inputs = inputs});
+            if (!built.ok()) return built.status();
+            if (auto st = ground(*built); !st.ok()) return st;
+            return built;
+        }
+    };
+
+    // Aggregate(keys, aggregates) -> [Filter(HAVING)] -> Project(select list [+ hidden sort columns]) -> [Sort ->
+    // [Project(select list)]]
+    absl::StatusOr<RelPtr> AstBuilder::build_sql_aggregate(const plan::SqlAggregate &query,
+                                                           const std::optional<int64_t> plan_id) {
+        auto input = build_rel(query.input());
+        if (!input.ok()) return input.status();
+        SqlAggregation a{.builder = *this, .query = query, .input_cols = output_of(**input), .inputs = {input->get()}};
+        for (const auto &e : query.select_expressions()) {
+            if (e.has_alias() && e.alias().name_size() == 1) a.aliases.emplace_back(e.alias().name(0), &e.alias().expr());
+        }
+
+        for (const auto &g : query.grouping_expressions()) {
+            const sc::Expression *key_expr = &g;
+            if (const auto *aliased = a.alias_for(g)) {
+                if (contains_aggregate_call(*aliased)) {
+                    return absl::InvalidArgumentError(absl::StrCat(
+                        "[GROUP_BY_AGGREGATE] Aggregate functions are not allowed in GROUP BY, but found ",
+                        sql_name(*aliased), ". SQLSTATE: 42903"));
+                }
+                key_expr = aliased;
+            }
+            auto key = build_expr(*key_expr, a.input_scope());
+            if (!key.ok()) return key.status();
+            if (std::ranges::any_of(a.keys, [&](const NamedExpr &k) { return ast::equal(*k.expr, **key); })) continue;
+            if (const auto *ref = std::get_if<Reference>(&(*key)->node)) {   // a column: keeps its id and qualifier
+                auto col = column_by_id(a.input_cols, ref->id);
+                if (!col.ok()) return col.status();
+                a.keys.push_back(NamedExpr{col->id, col->name, *std::move(key), col->qualifier});
+            } else {
+                a.keys.push_back(NamedExpr{fresh_id(), sql_name(*key_expr), *std::move(key)});
+            }
+        }
+
+        std::vector<NamedExpr> columns;
+        for (const auto &e : query.select_expressions()) {
+            if (e.has_unresolved_star()) {   // every input column, each of which must be grouped
+                if (e.unresolved_star().has_unparsed_target()) return absl::UnimplementedError("qualified star");
+                for (const auto &c : a.input_cols) {
+                    ExprPtr ref = expr(Reference{c.id}, c.type, c.nullable);
+                    if (auto st = a.ground(ref); !st.ok()) return st;
+                    columns.push_back(NamedExpr{c.id, c.name, std::move(ref), c.qualifier});
+                }
+                continue;
+            }
+            if (e.has_alias() && e.alias().name_size() != 1) return absl::UnimplementedError("alias with multiple names");
+            const sc::Expression &inner = e.has_alias() ? e.alias().expr() : e;
+            auto built = a.build(inner);
+            if (!built.ok()) return built.status();
+            if (e.has_alias()) {
+                columns.push_back(NamedExpr{fresh_id(), e.alias().name(0), *std::move(built)});
+                continue;
+            }
+            // a grouping column selected as is keeps its identity; anything else is named like Spark names it
+            if (const auto *ref = std::get_if<Reference>(&(*built)->node)) {
+                const auto key = std::ranges::find_if(a.keys, [&](const NamedExpr &k) {
+                    return k.id == ref->id && std::holds_alternative<Reference>(k.expr->node);
+                });
+                if (key != a.keys.end()) {
+                    columns.push_back(NamedExpr{key->id, key->name, *std::move(built), key->qualifier});
+                    continue;
+                }
+            }
+            columns.push_back(NamedExpr{fresh_id(), sql_name(inner), *std::move(built)});
+        }
+
+        ExprPtr having;
+        if (query.has_having()) {
+            sc::Expression h = query.having();
+            a.inline_aliases(h);
+            auto built = a.build(std::move(h));
+            if (!built.ok()) return built.status();
+            if ((*built)->type != DataType::boolean()) {
+                return absl::InvalidArgumentError("type error: the HAVING condition is not of boolean type");
+            }
+            having = *std::move(built);
+        }
+
+        // ORDER BY: a name of the select list is that output column (Spark resolves ORDER BY against it first);
+        // otherwise an expression equal to a select item is that item, and anything else a hidden column
+        const size_t n_out = columns.size();
+        std::vector<SortKey> sort_keys;
+        for (const auto &o : query.order()) {
+            auto spec = sort_spec(o);
+            if (!spec.ok()) return spec.status();
+            const NamedExpr *target = nullptr;
+            if (o.child().has_unresolved_attribute() && !o.child().unresolved_attribute().has_plan_id()) {
+                const auto parts = parse_identifier(o.child().unresolved_attribute().unparsed_identifier());
+                if (parts.ok() && parts->size() == 1) {
+                    for (size_t i = 0; i < n_out && !target; ++i)
+                        if (absl::EqualsIgnoreCase(columns[i].name, (*parts)[0])) target = &columns[i];
+                }
+            }
+            if (!target) {
+                sc::Expression k = o.child();
+                a.inline_aliases(k);
+                auto built = a.build(std::move(k));
+                if (!built.ok()) return built.status();
+                for (const auto &c : columns)
+                    if (ast::equal(*c.expr, **built)) target = &c;
+                if (!target) {
+                    columns.push_back(NamedExpr{fresh_id(), absl::StrCat("sort#", columns.size() - n_out), *std::move(built)});
+                    target = &columns.back();
+                }
+            }
+            sort_keys.push_back(SortKey{expr(Reference{target->id}, target->expr->type, target->expr->nullable),
+                                        spec->first, spec->second});
+        }
+        std::vector<NamedExpr> outputs;   // the select list over the sort, without the hidden columns
+        if (columns.size() > n_out) {
+            for (size_t i = 0; i < n_out; ++i) {
+                const auto &c = columns[i];
+                outputs.push_back(NamedExpr{c.id, c.name, expr(Reference{c.id}, c.expr->type, c.expr->nullable), c.qualifier});
+            }
+        }
+
+        RelPtr rel = std::make_unique<Relation>(std::nullopt, Aggregate{*std::move(input), std::move(a.keys), std::move(a.aggs)});
+        if (having) rel = std::make_unique<Relation>(std::nullopt, Filter{std::move(rel), std::move(having)});
+        rel = std::make_unique<Relation>(std::nullopt, Project{std::move(rel), std::move(columns)});
+        if (!sort_keys.empty()) rel = std::make_unique<Relation>(std::nullopt, Sort{std::move(rel), std::move(sort_keys)});
+        if (!outputs.empty()) rel = std::make_unique<Relation>(std::nullopt, Project{std::move(rel), std::move(outputs)});
+        rel->plan_id = plan_id;
+        return rel;
+    }
+
     // Spark's USING join: an equi-join on the named columns, followed by a projection that outputs each
     // using column once, then the remaining left columns, then the remaining right columns.
     absl::StatusOr<RelPtr> AstBuilder::build_using_join(RelPtr left, RelPtr right, const JoinType type,
@@ -1000,6 +1396,12 @@ namespace plume_spark {
                 if (plan_id) (*built)->plan_id = plan_id;
                 return built;
             }
+            case spark::connect::Relation::kExtension: {
+                plan::SqlAggregate aggregate;   // from the SQL translator
+                if (rel.extension().UnpackTo(&aggregate)) return build_sql_aggregate(aggregate, plan_id);
+                return absl::UnimplementedError(
+                    absl::StrCat("relation extension '", rel.extension().type_url(), "' not implemented"));
+            }
             case spark::connect::Relation::kCachedLocalRelation:
                 return absl::UnimplementedError(
                     "CachedLocalRelation (createDataFrame data above spark.sql.session.localRelationCacheThreshold) is not supported");
@@ -1041,8 +1443,8 @@ namespace plume_spark {
                                 const auto in = column_by_id(input_cols, ref->id);
                                 if (!in.ok()) return in.status();
                                 cols.push_back({in->id, in->name, *std::move(built_expr), in->qualifier});
-                            } else {
-                                return absl::UnimplementedError("todo: unnamed projection expressions");
+                            } else {   // a computed column, named like Spark names it: "(a + 1)", "upper(s)"
+                                cols.push_back(NamedExpr{fresh_id(), sql_name(e), *std::move(built_expr)});
                             }
                             break;
                         }
@@ -1142,51 +1544,45 @@ namespace plume_spark {
                 auto input = build_rel(rel.sort().input());
                 if (!input.ok()) return input.status();
 
-                auto input_cols = output_of(**input);
+                const auto input_cols = output_of(**input);
                 const Relation *inputs[] = {input->get()};
+                // Like Spark (ResolveMissingReferences), a key over a projection may use columns it drops, as in
+                // SELECT a FROM t ORDER BY b: the projection computes such a key as an extra column, the sort uses
+                // it, and a projection above drops it again.
+                auto *project = std::get_if<Project>(&(*input)->node);
+                std::vector<OutputColumn> below_cols;
+                const Relation *below[] = {project ? project->input.get() : nullptr};
+                if (project) below_cols = output_of(*project->input);
+                bool hidden = false;
 
                 std::vector<SortKey> sort_keys;
                 for (const auto &s : rel.sort().order()) {
                     auto expr = build_expr(s.child(), Scope{.cols = input_cols, .inputs = inputs});
+                    if (!expr.ok() && project && absl::StartsWith(expr.status().message(), "[UNRESOLVED_COLUMN]")) {
+                        auto missing = build_expr(s.child(), Scope{.cols = below_cols, .inputs = below});
+                        if (missing.ok()) {
+                            const ColumnId id = fresh_id();
+                            ExprPtr ref = ast::expr(Reference{id}, (*missing)->type, (*missing)->nullable);
+                            project->columns.push_back(NamedExpr{id, absl::StrCat("sort#", sort_keys.size()), *std::move(missing)});
+                            expr = std::move(ref);
+                            hidden = true;
+                        }
+                    }
                     if (!expr.ok()) return expr.status();
 
-                    auto get_dir = [](const sc::Expression_SortOrder_SortDirection d) -> absl::StatusOr<SortDir> {
-                        switch (d) {
-                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_ASCENDING:
-                                return SortDir::Asc;
-                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_DESCENDING:
-                                return SortDir::Desc;
-                            case spark::connect::Expression_SortOrder_SortDirection_SORT_DIRECTION_UNSPECIFIED:
-                            case spark::connect::Expression_SortOrder_SortDirection_Expression_SortOrder_SortDirection_INT_MIN_SENTINEL_DO_NOT_USE_:
-                            case spark::connect::Expression_SortOrder_SortDirection_Expression_SortOrder_SortDirection_INT_MAX_SENTINEL_DO_NOT_USE_:
-                            default:
-                                return absl::InvalidArgumentError("unexpected sort direction");
-                        }
-                    };
-
-                    auto get_null_order = [](const sc::Expression_SortOrder_NullOrdering n) -> absl::StatusOr<NullOrder> {
-                        switch (n) {
-                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_FIRST:
-                                return NullOrder::First;
-                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_LAST:
-                                return NullOrder::Last;
-                            case spark::connect::Expression_SortOrder_NullOrdering_SORT_NULLS_UNSPECIFIED:
-                            case spark::connect::Expression_SortOrder_NullOrdering_Expression_SortOrder_NullOrdering_INT_MIN_SENTINEL_DO_NOT_USE_:
-                            case spark::connect::Expression_SortOrder_NullOrdering_Expression_SortOrder_NullOrdering_INT_MAX_SENTINEL_DO_NOT_USE_:
-                            default:
-                                return absl::InvalidArgumentError("unexpected null ordering");
-                        }
-                    };
-
-                    auto dir = get_dir(s.direction());
-                    if (!dir.ok()) return dir.status();
-
-                    auto null_order = get_null_order(s.null_ordering());
-                    if (!null_order.ok()) return null_order.status();
-
-                    sort_keys.emplace_back(*std::move(expr), *dir, *null_order);
+                    auto spec = sort_spec(s);
+                    if (!spec.ok()) return spec.status();
+                    sort_keys.push_back(SortKey{*std::move(expr), spec->first, spec->second});
                 }
-                return std::make_unique<Relation>(plan_id, Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
+                if (!hidden) {
+                    return std::make_unique<Relation>(plan_id, Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
+                }
+                std::vector<NamedExpr> outputs;
+                for (const auto &c : input_cols) {
+                    outputs.push_back(NamedExpr{c.id, c.name, ast::expr(Reference{c.id}, c.type, c.nullable), c.qualifier});
+                }
+                auto sorted = std::make_unique<Relation>(std::nullopt, Sort{.input = *std::move(input), .keys = std::move(sort_keys)});
+                return std::make_unique<Relation>(plan_id, Project{.input = std::move(sorted), .columns = std::move(outputs)});
             }
             case spark::connect::Relation::kLimit: {
                 auto input = build_rel(rel.limit().input());

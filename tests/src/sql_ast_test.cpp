@@ -69,6 +69,58 @@ namespace plume_spark {
             EXPECT_EQ(output(**ast), "s:string");
         }
 
+        // like Spark names them: Spark's toPrettySQL
+        TEST(SqlAst, NamesComputedColumns) {
+            AstBuilder b;
+            auto ast = b.build(sql_relation("SELECT id + 1, -id, 1.5D, 'x', DATE '2020-01-02', id = 1 FROM range(1)"));
+            ASSERT_TRUE(ast.ok()) << ast.status();
+            EXPECT_EQ(output(**ast), "(id + 1):bigint, (- id):bigint, 1.5:double, x:string, DATE '2020-01-02':date, "
+                                     "(id = 1):boolean");
+        }
+
+        TEST(SqlAst, Aggregates) {
+            AstBuilder b;
+            const auto check = [&](const std::string &query, const std::string &expected) {
+                auto ast = b.build(sql_relation(query));
+                ASSERT_TRUE(ast.ok()) << query << ": " << ast.status();
+                EXPECT_EQ(output(**ast), expected) << query;
+            };
+            check("SELECT count(*), sum(id) * 2, max(id) FROM range(10)", "count(1):bigint, (sum(id) * 2):bigint, max(id):bigint");
+            check("SELECT id > 4 AS big, count(*) AS n, sum(id) AS total FROM range(10) GROUP BY id > 4 ORDER BY big",
+                  "big:boolean, n:bigint, total:bigint");
+            // a grouping column keeps its name; sorting by an aggregate not selected adds and drops a column
+            check("SELECT r.id FROM range(10) r GROUP BY id HAVING count(*) >= 1 ORDER BY sum(id) DESC", "id:bigint");
+            check("SELECT id + 1 AS k, count(*) AS n FROM range(5) GROUP BY k ORDER BY n, 1", "k:bigint, n:bigint");
+            check("SELECT * FROM range(3) GROUP BY id", "id:bigint");
+            check("SELECT avg(id) AS a FROM range(4) HAVING a > 1", "a:double");
+        }
+
+        // ORDER BY a column the SELECT drops: computed below the sort and dropped above it, like in Spark
+        TEST(SqlAst, OrderByUnselectedColumn) {
+            AstBuilder b;
+            auto ast = b.build(sql_relation("SELECT id * 2 AS d FROM range(5) ORDER BY id DESC, d"));
+            ASSERT_TRUE(ast.ok()) << ast.status();
+            EXPECT_EQ(output(**ast), "d:bigint");
+            ASSERT_TRUE(std::holds_alternative<ast::Project>((*ast)->node));
+
+            // with DISTINCT the sort sees only the output, like in Spark
+            auto distinct = b.build(sql_relation("SELECT DISTINCT id * 2 AS d FROM range(5) ORDER BY id"));
+            EXPECT_TRUE(absl::StrContains(distinct.status().message(), "[UNRESOLVED_COLUMN]")) << distinct.status();
+        }
+
+        TEST(SqlAst, AggregateErrors) {
+            AstBuilder b;
+            const auto error = [&](const std::string &query, std::string_view expected) {
+                auto ast = b.build(sql_relation(query));
+                ASSERT_FALSE(ast.ok()) << query;
+                EXPECT_TRUE(absl::StrContains(ast.status().message(), expected)) << query << ": " << ast.status();
+            };
+            error("SELECT id, count(*) FROM range(5)", "[MISSING_GROUP_BY]");
+            error("SELECT id, count(*) FROM range(5) GROUP BY id + 1", "[MISSING_AGGREGATION] The non-aggregating expression \"id\"");
+            error("SELECT count(*) AS n FROM range(5) GROUP BY n", "[GROUP_BY_AGGREGATE]");
+            error("SELECT id FROM range(5) GROUP BY id HAVING id", "HAVING condition is not of boolean type");
+        }
+
         TEST(SqlAst, Errors) {
             AstBuilder b;
             auto missing = b.build(sql_relation("SELECT * FROM orders"));
@@ -79,8 +131,8 @@ namespace plume_spark {
             EXPECT_EQ(syntax.status().code(), absl::StatusCode::kInvalidArgument);
             EXPECT_TRUE(absl::StrContains(syntax.status().message(), "[PARSE_SYNTAX_ERROR]")) << syntax.status();
 
-            auto group_by = b.build(sql_relation("SELECT id FROM range(3) GROUP BY id"));
-            EXPECT_EQ(group_by.status().code(), absl::StatusCode::kUnimplemented) << group_by.status();
+            auto subquery = b.build(sql_relation("SELECT (SELECT 1) FROM range(3)"));
+            EXPECT_EQ(subquery.status().code(), absl::StatusCode::kUnimplemented) << subquery.status();
 
             auto unresolved = b.build(sql_relation("SELECT nope FROM range(3)"));
             EXPECT_TRUE(absl::StrContains(unresolved.status().message(), "[UNRESOLVED_COLUMN]")) << unresolved.status();

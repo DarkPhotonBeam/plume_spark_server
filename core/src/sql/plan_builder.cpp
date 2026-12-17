@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <absl/strings/ascii.h>
+#include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
@@ -19,6 +20,7 @@
 #include "literals.hpp"
 #include "parse_driver.hpp"
 #include "plume_spark/sql/parser.hpp"
+#include "plume_spark/sql_aggregate.pb.h"
 
 // `lhs = *std::move(rexpr)` for an absl::StatusOr, or return its error
 #define SQL_ASSIGN_OR_RETURN(lhs, rexpr) SQL_ASSIGN_OR_RETURN_IMPL(SQL_CONCAT(sql_status_or_, __LINE__), lhs, rexpr)
@@ -671,17 +673,38 @@ namespace plume_spark::sql {
 
         // ---- relations -------------------------------------------------------------------------------------
 
-        // A select list item as later clauses see it: ORDER BY 2 refers to the second item by its name.
+        // A select list item as later clauses see it: ORDER BY 2 and GROUP BY 2 refer to the second item.
         struct SelectItem {
             std::optional<std::string> name;   // unset: a computed expression without alias
             bool star = false;
+            Expr expr;                         // without its alias
+            std::string text;                  // as written, for messages
+            bool aggregate = false;            // calls an aggregate function
         };
 
-        // a relation and, for a plain SELECT, its select list
+        // A query term: a relation and, for a plain SELECT, its select list. An aggregating SELECT is kept apart
+        // until ORDER BY is known, which goes into it (it may sort by aggregates that are not selected).
         struct Query {
-            Rel rel;
+            Rel rel;   // unless `aggregate`
             std::optional<std::vector<SelectItem>> select;
+            std::optional<::plume_spark::plan::SqlAggregate> aggregate;
+            bool distinct = false;   // SELECT DISTINCT of `aggregate`
         };
+
+        // the relation of a query term
+        Rel finish(Query &q) {
+            if (!q.aggregate) return std::move(q.rel);
+            Rel rel;
+            rel.mutable_extension()->PackFrom(*q.aggregate);
+            q.aggregate.reset();
+            if (q.distinct) {
+                Rel d;
+                *d.mutable_deduplicate()->mutable_input() = std::move(rel);
+                d.mutable_deduplicate()->set_all_columns_as_keys(true);
+                rel = std::move(d);
+            }
+            return rel;
+        }
 
         StatusOr<Rel> query(P::QueryContext *ctx);
         StatusOr<Rel> relation(P::RelationContext *ctx);
@@ -825,7 +848,54 @@ namespace plume_spark::sql {
             return *std::move(result);
         }
 
-        // SELECT ... FROM ... WHERE ..., built bottom-up in Spark's order: FROM, WHERE, SELECT, DISTINCT
+        // GROUP BY: expressions, positions in the select list (spark.sql.groupByOrdinal) or ALL. Names of select
+        // aliases (spark.sql.groupByAliases) are resolved later, as they apply only when no input column matches.
+        StatusOr<std::vector<Expr>> group_by(P::AggregationClauseContext *ctx, const std::vector<SelectItem> &items) {
+            if (ctx->kind) return unsupported(ctx, "ROLLUP, CUBE and GROUPING SETS");
+            std::vector<P::ExpressionContext *> exprs;
+            for (auto *g : ctx->groupingExpressionsWithGroupingAnalytics) {
+                if (g->groupingAnalytics()) return unsupported(g, "ROLLUP, CUBE and GROUPING SETS");
+                exprs.push_back(g->expression());
+            }
+            for (auto *n : ctx->groupingExpressions) exprs.push_back(n->expression());
+
+            std::vector<Expr> keys;
+            if (exprs.size() == 1 && absl::EqualsIgnoreCase(original_text(exprs[0]), "ALL")) {
+                // GROUP BY ALL: by every select item without aggregate functions
+                for (const auto &item : items) {
+                    if (item.star) return unsupported(ctx, "GROUP BY ALL with *");
+                    if (!item.aggregate) keys.push_back(item.expr);
+                }
+                return keys;
+            }
+            for (auto *x : exprs) {
+                SQL_ASSIGN_OR_RETURN(auto e, expression(x));
+                if (!e.has_literal() || !e.literal().has_integer()) {
+                    keys.push_back(std::move(e));
+                    continue;
+                }
+                const int64_t pos = e.literal().integer();
+                if (pos < 1 || pos > static_cast<int64_t>(items.size())) {
+                    return absl::InvalidArgumentError(absl::StrCat(
+                        "[GROUP_BY_POS_OUT_OF_RANGE] GROUP BY position ", pos, " is not in select list (valid range is [1, ",
+                        items.size(), "]). SQLSTATE: 42805 (", position(x), ")"));
+                }
+                for (int64_t i = 0; i < pos; ++i)
+                    if (items[i].star) return unsupported(x, "GROUP BY position after a *");
+                const auto &item = items[pos - 1];
+                if (item.aggregate) {
+                    return absl::InvalidArgumentError(absl::StrCat(
+                        "[GROUP_BY_POS_AGGREGATE] GROUP BY ", pos, " refers to an expression ", item.text,
+                        " that contains an aggregate function. Aggregate functions are not allowed in GROUP BY. "
+                        "SQLSTATE: 42903 (", position(x), ")"));
+                }
+                keys.push_back(item.expr);
+            }
+            return keys;
+        }
+
+        // SELECT ... FROM ... WHERE ..., built bottom-up in Spark's order: FROM, WHERE, SELECT, DISTINCT. With GROUP
+        // BY, HAVING or an aggregate function it aggregates: a SqlAggregate, resolved by AstBuilder.
         StatusOr<Query> query_specification(P::QuerySpecificationContext *ctx) {
             auto *spec = dynamic_cast<P::RegularQuerySpecificationContext *>(ctx);
             if (!spec) return unsupported(ctx, "SELECT TRANSFORM / MAP / REDUCE");
@@ -833,9 +903,7 @@ namespace plume_spark::sql {
             if (!spec->lateralView().empty()) return unsupported(spec, "LATERAL VIEW");
             if (spec->windowClause()) return unsupported(spec->windowClause(), "WINDOW");
             if (spec->qualifyClause()) return unsupported(spec->qualifyClause(), "QUALIFY");
-            if (spec->aggregationClause()) return unsupported(spec->aggregationClause(), "GROUP BY");
-            if (spec->havingClause()) return unsupported(spec->havingClause(), "HAVING");
-            if (contains_aggregate(select)) return unsupported(select, "aggregate functions");
+            const bool aggregating = spec->aggregationClause() || spec->havingClause() || contains_aggregate(select);
             // hints (/*+ ... */) only guide Spark's planner: ignored
 
             Rel rel;
@@ -853,12 +921,12 @@ namespace plume_spark::sql {
                 rel = std::move(f);
             }
 
-            Rel project;
-            *project.mutable_project()->mutable_input() = std::move(rel);
+            std::vector<Expr> exprs;
             std::vector<SelectItem> items;
             for (auto *ne : select->namedExpressionSeq()->namedExpression()) {
                 SQL_ASSIGN_OR_RETURN(auto e, expression(ne->expression()));
-                SelectItem item;
+                SelectItem item{.expr = e, .text = original_text(ne->expression()),
+                                .aggregate = contains_aggregate(ne->expression())};
                 if (ne->name || ne->identifierList()) {
                     std::vector<std::string> names;
                     if (ne->name) {
@@ -877,18 +945,36 @@ namespace plume_spark::sql {
                 } else if (e.has_unresolved_attribute()) {
                     item.name = last_part(e.unresolved_attribute().unparsed_identifier());   // t.a is named a
                 }
-                *project.mutable_project()->add_expressions() = std::move(e);
+                exprs.push_back(std::move(e));
                 items.push_back(std::move(item));
             }
-            rel = std::move(project);
+            const bool distinct = select->setQuantifier() && select->setQuantifier()->DISTINCT();
 
-            if (auto *q = select->setQuantifier(); q && q->DISTINCT()) {
+            if (aggregating) {
+                ::plume_spark::plan::SqlAggregate agg;
+                *agg.mutable_input() = std::move(rel);
+                for (auto &e : exprs) *agg.add_select_expressions() = std::move(e);
+                if (auto *group = spec->aggregationClause()) {
+                    SQL_ASSIGN_OR_RETURN(auto keys, group_by(group, items));
+                    for (auto &k : keys) *agg.add_grouping_expressions() = std::move(k);
+                }
+                if (auto *having = spec->havingClause()) {
+                    SQL_ASSIGN_OR_RETURN(*agg.mutable_having(), boolean_expression(having->booleanExpression()));
+                }
+                return Query{.select = std::move(items), .aggregate = std::move(agg), .distinct = distinct};
+            }
+
+            Rel project;
+            *project.mutable_project()->mutable_input() = std::move(rel);
+            for (auto &e : exprs) *project.mutable_project()->add_expressions() = std::move(e);
+            rel = std::move(project);
+            if (distinct) {
                 Rel d;
                 *d.mutable_deduplicate()->mutable_input() = std::move(rel);
                 d.mutable_deduplicate()->set_all_columns_as_keys(true);
                 rel = std::move(d);
             }
-            return Query{std::move(rel), std::move(items)};
+            return Query{.rel = std::move(rel), .select = std::move(items)};
         }
 
         StatusOr<Query> query_term(P::QueryTermContext *ctx);
@@ -897,12 +983,12 @@ namespace plume_spark::sql {
             if (auto *d = dynamic_cast<P::QueryPrimaryDefaultContext *>(ctx)) return query_specification(d->querySpecification());
             if (auto *s = dynamic_cast<P::SubqueryContext *>(ctx)) {
                 SQL_ASSIGN_OR_RETURN(auto rel, query(s->query()));
-                return Query{std::move(rel), std::nullopt};
+                return Query{.rel = std::move(rel)};
             }
             if (auto *t = dynamic_cast<P::TableContext *>(ctx)) {   // TABLE t
                 if (!t->identifierReference()->multipartIdentifier()) return unsupported(t, "IDENTIFIER(...) table names");
                 SQL_ASSIGN_OR_RETURN(auto parts, multipart_identifier(t->identifierReference()->multipartIdentifier()));
-                return Query{named_table(parts), std::nullopt};
+                return Query{.rel = named_table(parts)};
             }
             if (dynamic_cast<P::FromStmtContext *>(ctx)) return unsupported(ctx, "FROM-first queries");
             return unsupported(ctx, "VALUES");
@@ -915,8 +1001,8 @@ namespace plume_spark::sql {
                 SQL_ASSIGN_OR_RETURN(auto right, query_term(s->right));
                 Rel r;
                 auto *op = r.mutable_set_op();
-                *op->mutable_left_input() = std::move(left.rel);
-                *op->mutable_right_input() = std::move(right.rel);
+                *op->mutable_left_input() = finish(left);
+                *op->mutable_right_input() = finish(right);
                 switch (s->operator_->getType()) {
                     case P::UNION: op->set_set_op_type(sc::SetOperation::SET_OP_TYPE_UNION); break;
                     case P::INTERSECT: op->set_set_op_type(sc::SetOperation::SET_OP_TYPE_INTERSECT); break;
@@ -924,14 +1010,15 @@ namespace plume_spark::sql {
                 }
                 // UNION, INTERSECT and EXCEPT are DISTINCT unless ALL
                 op->set_is_all(s->setQuantifier() && s->setQuantifier()->ALL());
-                return Query{std::move(r), std::nullopt};
+                return Query{.rel = std::move(r)};
             }
             return unsupported(ctx, "SQL pipe operators");
         }
 
-        // ORDER BY 2: the second select item, by its name (spark.sql.orderByOrdinal)
+        // ORDER BY 2: the second select item (spark.sql.orderByOrdinal). Above a SELECT it is referred to by its
+        // name; in an aggregate by its expression, which AstBuilder matches to the item.
         StatusOr<Expr> order_by_ordinal(const int64_t pos, const std::optional<std::vector<SelectItem>> &select,
-                                        P::SortItemContext *ctx) {
+                                        const bool in_aggregate, P::SortItemContext *ctx) {
             if (!select) return unsupported(ctx, "ORDER BY position here (only after a plain SELECT)");
             if (pos < 1 || pos > static_cast<int64_t>(select->size())) {
                 return absl::InvalidArgumentError(absl::StrCat(
@@ -941,6 +1028,7 @@ namespace plume_spark::sql {
             for (int64_t i = 0; i < pos; ++i)
                 if ((*select)[i].star) return unsupported(ctx, "ORDER BY position after a *");
             const auto &item = (*select)[pos - 1];
+            if (in_aggregate) return item.expr;
             if (!item.name) return unsupported(ctx, "ORDER BY position of an expression without alias");
             Expr e;
             e.mutable_unresolved_attribute()->set_unparsed_identifier(quote_part(*item.name));
@@ -965,23 +1053,29 @@ namespace plume_spark::sql {
             return static_cast<int32_t>(*v);
         }
 
-        // ORDER BY, then OFFSET, then LIMIT on top of the query term, like Spark
+        // ORDER BY, then OFFSET, then LIMIT on top of the query term, like Spark. ORDER BY of an aggregate goes
+        // into it, as it may refer to its input (aggregates, grouping expressions), unless SELECT DISTINCT
+        // limits it to the output.
         StatusOr<Rel> query_organization(Query q, P::QueryOrganizationContext *ctx) {
             if (!ctx->clusterBy.empty() || !ctx->distributeBy.empty() || !ctx->sort.empty())
                 return unsupported(ctx, "CLUSTER BY, DISTRIBUTE BY and SORT BY");
             if (ctx->windowClause()) return unsupported(ctx->windowClause(), "WINDOW");
-            Rel rel = std::move(q.rel);
-            if (!ctx->order.empty()) {
+            const bool order_in_aggregate = q.aggregate && !q.distinct;
+            std::vector<Expr::SortOrder> orders;
+            for (auto *item : ctx->order) {
+                SQL_ASSIGN_OR_RETURN(auto order, sort_item(item));
+                if (order.child().has_literal() && order.child().literal().has_integer()) {
+                    SQL_ASSIGN_OR_RETURN(*order.mutable_child(), order_by_ordinal(order.child().literal().integer(),
+                                                                                  q.select, order_in_aggregate, item));
+                }
+                if (order_in_aggregate) *q.aggregate->add_order() = std::move(order);
+                else orders.push_back(std::move(order));
+            }
+            Rel rel = finish(q);
+            if (!orders.empty()) {
                 Rel s;
                 auto *sort = s.mutable_sort();
-                for (auto *item : ctx->order) {
-                    SQL_ASSIGN_OR_RETURN(auto order, sort_item(item));
-                    if (order.child().has_literal() && order.child().literal().has_integer()) {
-                        SQL_ASSIGN_OR_RETURN(*order.mutable_child(),
-                                             order_by_ordinal(order.child().literal().integer(), q.select, item));
-                    }
-                    *sort->add_order() = std::move(order);
-                }
+                for (auto &o : orders) *sort->add_order() = std::move(o);
                 *sort->mutable_input() = std::move(rel);
                 sort->set_is_global(true);
                 rel = std::move(s);
