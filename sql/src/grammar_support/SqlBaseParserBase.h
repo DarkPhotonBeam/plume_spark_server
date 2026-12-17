@@ -1,5 +1,5 @@
 #pragma once
-// Base class of the parser ANTLR generates from core/grammar/SqlBaseParser.g4: the C++ port of the Java @members
+// Base class of the parser ANTLR generates from sql/grammar/SqlBaseParser.g4: the C++ port of the Java @members
 // block of Spark's grammar, which scripts/fetch_grammar.py removes. Member names are those the grammar's
 // predicates and actions use, so they must not be renamed.
 

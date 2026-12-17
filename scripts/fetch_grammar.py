@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Downloads Spark's SQL grammar (SqlBaseLexer.g4, SqlBaseParser.g4) into core/grammar, adapted for ANTLR's C++ target.
+"""Downloads Spark's SQL grammar (SqlBaseLexer.g4, SqlBaseParser.g4) into sql/grammar, adapted for ANTLR's C++ target.
 
 Usage: scripts/fetch_grammar.py [--tag v4.3.0]   (or SPARK_TAG=...)
 
 Spark's grammar embeds Java: two @members blocks, a Java @header and three Java actions. ANTLR copies embedded code
 verbatim into whatever it generates and has no per-language actions, so these are the only edits. The logic now lives
-in hand-written C++ base classes (core/src/sql/grammar_support), which the generated lexer and parser derive from
+in hand-written C++ base classes (sql/src/grammar_support), which the generated lexer and parser derive from
 (CMake passes -DsuperClass). All other embedded predicates and actions are plain calls or flags, valid C++ as they are.
 
 Each edit must match exactly once, and afterwards every embedded action or predicate must be a plain call or flag;
@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 BASE = "https://raw.githubusercontent.com/apache/spark/{tag}/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/{file}"
-DEST = Path(__file__).resolve().parent.parent / "core" / "grammar"
+DEST = Path(__file__).resolve().parent.parent / "sql" / "grammar"
 
 # (file, description, regex, replacement); each regex must match exactly once
 EDITS = [

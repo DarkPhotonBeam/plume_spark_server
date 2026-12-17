@@ -1,5 +1,5 @@
 #pragma once
-// Base class of the lexer ANTLR generates from core/grammar/SqlBaseLexer.g4: the C++ port of the Java @members
+// Base class of the lexer ANTLR generates from sql/grammar/SqlBaseLexer.g4: the C++ port of the Java @members
 // block of Spark's grammar, which scripts/fetch_grammar.py removes. Method names are those the grammar's
 // actions and predicates call.
 
