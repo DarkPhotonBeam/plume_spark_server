@@ -16,12 +16,19 @@
 #include "plume_spark/ast/relation.hpp"
 #include "plume_spark/catalog/data_source.hpp"
 #include "plume_spark/session.hpp"
+#include "plume_spark/sql/parser_options.hpp"
 
 namespace plume_spark {
+    // How spark.sql() queries are read: Spark SQL, through the same resolution as DataFrame plans, or DuckDB's
+    // SQL, compiled by plume directly (the earlier path, kept for queries the Spark SQL path cannot run yet).
+    enum class SqlDialect { Spark, DuckDB };
+
     // Settings for compiling a plan with plume, read from the session's config.
     struct CompileConfig {
         plume::plan::PlannerConfig converter;                    // plume.converter.*
         size_t fetcher_threads = catalog::kDefaultFetcherThreads; // plume.fetcherThreads
+        SqlDialect sql_dialect = SqlDialect::Spark;               // plume.sql.dialect: spark | duckdb
+        sql::SqlParserOptions sql_parser;                         // Spark's defaults
     };
 
     // Unset keys keep plume's defaults. A value that doesn't parse as the key's type is an InvalidArgument error.
@@ -53,7 +60,8 @@ namespace plume_spark {
     // The query of a Relation{sql}; parameterized SQL is not supported.
     absl::StatusOr<std::string> sql_query(const ::spark::connect::SQL &sql);
 
-    // Compiles a SQL query (DuckDB dialect) with plume; `limit` caps the rows (used by show()).
+    // Compiles a SQL query (DuckDB dialect, plume.sql.dialect=duckdb) with plume; `limit` caps the rows (used by
+    // show()). Spark SQL goes through compile() instead: AstBuilder reads Relation{sql} like any other relation.
     absl::StatusOr<CompiledSql> compile_sql(duckdb::Connection &con, const std::string &query,
                                             const std::string &name, const CompileConfig &cfg,
                                             std::optional<uint64_t> limit = std::nullopt);

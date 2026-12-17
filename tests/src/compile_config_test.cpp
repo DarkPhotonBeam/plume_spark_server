@@ -61,3 +61,21 @@ namespace {
         }
     }
 } // namespace
+
+namespace {
+    TEST(CompileConfig, SqlDialect) {
+        const auto def = config_from();
+        ASSERT_TRUE(def.ok()) << def.status();
+        EXPECT_EQ(def->sql_dialect, plume_spark::SqlDialect::Spark);
+
+        const auto duck = config_from({{"plume.sql.dialect", "DuckDB"}});
+        ASSERT_TRUE(duck.ok()) << duck.status();
+        EXPECT_EQ(duck->sql_dialect, plume_spark::SqlDialect::DuckDB);
+
+        const auto spark = config_from({{"plume.sql.dialect", "spark"}});
+        ASSERT_TRUE(spark.ok()) << spark.status();
+        EXPECT_EQ(spark->sql_dialect, plume_spark::SqlDialect::Spark);
+
+        EXPECT_EQ(config_from({{"plume.sql.dialect", "postgres"}}).status().code(), absl::StatusCode::kInvalidArgument);
+    }
+}

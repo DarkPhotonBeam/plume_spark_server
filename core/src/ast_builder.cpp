@@ -16,6 +16,7 @@
 #include "plume_spark/catalog/parquet.hpp"
 #include "plume_spark/ast/expression.hpp"
 #include "plume_spark/ast/relation.hpp"
+#include "plume_spark/sql/parser.hpp"
 #include "plume_spark/types/coercion.hpp"
 
 namespace plume_spark {
@@ -762,6 +763,25 @@ namespace plume_spark {
         return absl::UnimplementedError("the data source format " + format + " is not supported");
     }
 
+    // A table by name (spark.table(), or a table in SQL). There is no catalog yet, so only Spark's "SQL on files"
+    // names resolve: <format>.`<path>`, e.g. parquet.`/data/t.parquet`, read like spark.read.format(...).load(path).
+    static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_named_table(const sc::Read_NamedTable &nt,
+                                                                                     const size_t fetcher_threads) {
+        auto parts = parse_identifier(nt.unparsed_identifier());
+        if (!parts.ok()) return parts.status();
+        static constexpr std::string_view kFileFormats[] = {"parquet", "csv", "json", "orc", "text", "avro", "binaryfile"};
+        if (parts->size() == 2 && std::ranges::find(kFileFormats, absl::AsciiStrToLower((*parts)[0])) != std::end(kFileFormats)) {
+            sc::Read_DataSource ds;
+            ds.set_format(absl::AsciiStrToLower((*parts)[0]));
+            ds.add_paths((*parts)[1]);
+            ds.mutable_options()->insert(nt.options().begin(), nt.options().end());
+            return get_data_source(ds, fetcher_threads);
+        }
+        return absl::InvalidArgumentError(absl::StrCat(
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `", display(*parts),
+            "` cannot be found (only files can be read by name, as <format>.`<path>`). SQLSTATE: 42P01"));
+    }
+
     // Spark Connect LocalRelation: the client's data, inline as an Arrow IPC stream
     static absl::StatusOr<std::shared_ptr<const catalog::DataSource>> get_local_relation(const sc::LocalRelation &lr) {
         if (!lr.has_data()) {
@@ -906,7 +926,8 @@ namespace plume_spark {
         switch (rel.rel_type_case()) {
             case spark::connect::Relation::kRead:
             {
-                auto ds = get_data_source(rel.read().data_source(), fetcher_threads_);
+                auto ds = rel.read().has_named_table() ? get_named_table(rel.read().named_table(), fetcher_threads_)
+                                                       : get_data_source(rel.read().data_source(), fetcher_threads_);
                 if (!ds.ok()) return ds.status();
 
                 auto cols = generate_columns(**ds);
@@ -963,6 +984,21 @@ namespace plume_spark {
                 if (!cols.ok()) return cols.status();
                 (*cols)[0].nullable = false; // Spark's range id is not nullable
                 return std::make_unique<Relation>(plan_id, Read{.data_source = *ds, .output = *cols});
+            }
+            case spark::connect::Relation::kSql: {
+                // spark.sql(): parsed into the plan a DataFrame program would send, then resolved like one
+                const auto &query = rel.sql();
+                if (!query.args().empty() || !query.pos_args().empty() || !query.named_arguments().empty() ||
+                    !query.pos_arguments().empty()) {
+                    return absl::UnimplementedError("parameterized SQL queries are not supported");
+                }
+                auto parsed = sql::parse_query(query.query(), sql_options_);
+                if (!parsed.ok()) return parsed.status();
+                auto built = build_rel(*parsed);
+                if (!built.ok()) return built.status();
+                // columns of the resulting DataFrame refer to it by the SQL relation's plan id
+                if (plan_id) (*built)->plan_id = plan_id;
+                return built;
             }
             case spark::connect::Relation::kCachedLocalRelation:
                 return absl::UnimplementedError(
