@@ -37,8 +37,9 @@ orders
 Currently only a subset of the Spark Connect DataFrame API is supported. `spark.sql()` takes Spark SQL, parsed with
 Spark's own grammar and resolved like a DataFrame plan, so it supports the same subset of expressions and
 operators: queries with SELECT, FROM (files as ``parquet.`path` `` or ``csv.`path` ``, joins, `range(n)`), WHERE,
-DISTINCT, ORDER BY, LIMIT and OFFSET. GROUP BY, set operations, subqueries and CTEs are not supported yet; set
-`plume.sql.dialect` to `duckdb` to run such queries in DuckDB's dialect, compiled by Plume directly.
+GROUP BY (expressions, positions, select aliases, ALL), aggregate functions, HAVING, DISTINCT, ORDER BY, LIMIT and
+OFFSET. Set operations, subqueries and CTEs are not supported yet; set `plume.sql.dialect` to `duckdb` to run such
+queries in DuckDB's dialect, compiled by Plume directly.
 
 ## Configuration
 
