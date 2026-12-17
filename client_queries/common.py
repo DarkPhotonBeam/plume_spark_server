@@ -35,6 +35,24 @@ def fixture(name: str, remote: bool = False) -> str:
     return os.path.join(FIXTURES, name)
 
 
+TPCH_DIR = os.environ.get("PLUME_TPCH_DIR", os.path.expanduser("~/data/tpch1"))
+TPCH_URL = os.environ.get("PLUME_TPCH_URL", "http://127.0.0.1:7777/tpch1")
+
+
+def tpch(table: str) -> str:
+    """A TPC-H table's parquet file (one file per table, e.g. lineitem/lineitem.1.parquet).
+
+    Spark reads it under $PLUME_TPCH_DIR (default ~/data/tpch1); the plume target gets the same
+    path under $PLUME_TPCH_URL (default http://127.0.0.1:7777/tpch1, plume-experiments' data-client,
+    which serves ~/data with range requests)."""
+    files = sorted(f for f in os.listdir(os.path.join(TPCH_DIR, table)) if f.endswith(".parquet"))
+    if len(files) != 1:
+        raise RuntimeError(f"expected one parquet file for TPC-H table '{table}', found {files}")
+    if os.environ.get("PLUME_TARGET") == "plume":
+        return f"{TPCH_URL.rstrip('/')}/{table}/{files[0]}"
+    return os.path.join(TPCH_DIR, table, files[0])
+
+
 def emit(df) -> None:
     start = time.perf_counter()
     pdf = df.toPandas()   # plan + execute + Arrow transfer: the part worth timing
