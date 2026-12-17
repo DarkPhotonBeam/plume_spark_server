@@ -152,15 +152,19 @@ namespace plume_spark {
                 *sql->mutable_pos_arguments() = sql_cmd.pos_arguments();
             }
             {
-                // fail on the spark.sql() call for queries plume can't compile, like Spark does
-                auto query = sql_query(rel.sql());
-                if (!query.ok()) return util::to_grpc(query.status());
-                duckdb::DuckDB db(nullptr);
-                duckdb::Connection con(db);
+                // fail on the spark.sql() call for queries that don't parse or resolve, like Spark does
                 auto compile_config = make_compile_config(sess);
                 if (!compile_config.ok()) return util::to_grpc(compile_config.status());
-                if (auto c = compile_sql(con, *query, op_id, *compile_config); !c.ok())
+                if (compile_config->sql_dialect == SqlDialect::DuckDB) {
+                    auto query = sql_query(rel.sql());
+                    if (!query.ok()) return util::to_grpc(query.status());
+                    duckdb::DuckDB db(nullptr);
+                    duckdb::Connection con(db);
+                    if (auto c = compile_sql(con, *query, op_id, *compile_config); !c.ok())
+                        return util::to_grpc(c.status());
+                } else if (auto c = compile(rel, /*physical=*/false, *compile_config); !c.ok()) {
                     return util::to_grpc(c.status());
+                }
             }
             auto res = make_response();
             *res.mutable_sql_command_result()->mutable_relation() = std::move(rel);
@@ -192,8 +196,8 @@ namespace plume_spark {
         auto compile_config = make_compile_config(sess);
         if (!compile_config.ok()) return util::to_grpc(compile_config.status());
 
-        if (root.has_sql()) {
-            // DataFrame from spark.sql()
+        if (root.has_sql() && compile_config->sql_dialect == SqlDialect::DuckDB) {
+            // DataFrame from spark.sql(), in DuckDB's dialect
             auto query = sql_query(root.sql());
             if (!query.ok()) return util::to_grpc(query.status());
             auto compiled = compile_sql(con, *query, op_id, *compile_config, limit);
@@ -202,7 +206,7 @@ namespace plume_spark {
             physical_plan = std::move(compiled->plan);
             out_cols = std::move(compiled->cols);
         } else {
-            // DataFrame API
+            // DataFrame API, and Spark SQL (AstBuilder parses it)
             auto compiled = compile(root, /*physical=*/true, *compile_config, limit);
             if (!compiled.ok()) return util::to_grpc(compiled.status());
             auto &ast = compiled->ast;

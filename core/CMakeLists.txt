@@ -29,6 +29,8 @@ add_library(plume_spark_core
         src/types/spark_types.cpp
         src/util/show_string.cpp
         src/sql/parse_driver.cpp
+        src/sql/plan_builder.cpp
+        src/sql/literals.cpp
 )
 add_library(plume_spark::core ALIAS plume_spark_core)
 

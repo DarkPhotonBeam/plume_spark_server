@@ -66,9 +66,17 @@ namespace plume_spark {
             return absl::OkStatus();
         }
 
+        absl::Status apply_sql_dialect(std::string_view key, std::string_view value, CompileConfig &cfg) {
+            if (absl::EqualsIgnoreCase(value, "spark")) cfg.sql_dialect = SqlDialect::Spark;
+            else if (absl::EqualsIgnoreCase(value, "duckdb")) cfg.sql_dialect = SqlDialect::DuckDB;
+            else return absl::InvalidArgumentError(absl::StrCat("invalid value '", value, "' for ", key, ": expected spark or duckdb"));
+            return absl::OkStatus();
+        }
+
         // converter key names match plume's benchmark runner config (third_party/plume/benchmarks/runner/src/config.cpp)
         constexpr ConfigOption kConfigOptions[] = {
             {"plume.fetcherThreads", apply_fetcher_threads},
+            {"plume.sql.dialect", apply_sql_dialect},
             {"plume.converter.preAggregate", apply_converter<&ConverterConfig::early_aggregation>},
             {"plume.converter.projectionPushdown", apply_converter<&ConverterConfig::projection_pushdown>},
             {"plume.converter.filterPushdown", apply_converter<&ConverterConfig::filter_pushdown>},
@@ -126,7 +134,7 @@ namespace plume_spark {
     absl::StatusOr<Compiled> compile(const sc::Relation &root, const bool physical,
                                      const CompileConfig &cfg,
                                      const std::optional<uint64_t> limit) {
-        AstBuilder ast_builder(cfg.fetcher_threads);
+        AstBuilder ast_builder(cfg.fetcher_threads, cfg.sql_parser);
         auto ast = ast_builder.build(root);
         if (!ast.ok()) {
             spdlog::error("building ast failed: {}", ast.status().ToString());
