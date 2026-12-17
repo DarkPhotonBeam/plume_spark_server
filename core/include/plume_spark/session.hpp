@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -8,6 +9,7 @@
 #include "spark/connect/common.pb.h"
 
 #include "plume_spark/config_defaults.hpp"
+#include "plume_spark/temp_views.hpp"
 
 namespace plume_spark {
     class Session {
@@ -47,9 +49,32 @@ namespace plume_spark {
             if (auto it = storage_levels_.find(relation_key); it != storage_levels_.end()) return it->second;
             return std::nullopt;
         }
+        // Temporary views. `name` is a single, unqualified name; an existing view is an error unless `replace`.
+        // Returns false if the view exists and `replace` is false.
+        bool create_temp_view(const std::string &name, ::spark::connect::Relation plan, const bool replace) {
+            std::lock_guard lock(mu_);
+            if (!replace && temp_views_->contains(name)) return false;
+            auto next = std::make_shared<TempViews>(*temp_views_);
+            next->insert_or_assign(name, TempView{std::move(plan), temp_views_});
+            temp_views_ = std::move(next);
+            return true;
+        }
+        bool drop_temp_view(const std::string &name) {
+            std::lock_guard lock(mu_);
+            if (!temp_views_->contains(name)) return false;
+            auto next = std::make_shared<TempViews>(*temp_views_);
+            next->erase(name);
+            temp_views_ = std::move(next);
+            return true;
+        }
+        std::shared_ptr<const TempViews> temp_views() const {
+            std::lock_guard lock(mu_);
+            return temp_views_;
+        }
     private:
         mutable std::mutex mu_;
         std::map<std::string, std::string, std::less<>> config_;
         std::map<std::string, ::spark::connect::StorageLevel> storage_levels_;
+        std::shared_ptr<const TempViews> temp_views_ = std::make_shared<const TempViews>();
     };
 }

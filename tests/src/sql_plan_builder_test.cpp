@@ -192,6 +192,49 @@ namespace plume_spark::sql {
 
         TEST(SqlPlan, TableStatement) { expect_plan("TABLE t", T("t")); }
 
+        // ---- common table expressions: inlined, aliased with their name ----
+
+        std::string sub(std::string_view input, std::string_view name) {
+            return StrCat("subquery_alias { input { ", input, R"( } alias: ")", name, R"(" })");
+        }
+
+        TEST(SqlCte, Inlined) {
+            const auto x = project(T("t"), {A("a")});
+            expect_plan("WITH x AS (SELECT a FROM t) SELECT a FROM x", project(sub(x, "x"), {A("a")}));
+            expect_plan("WITH x AS (SELECT a FROM t) SELECT * FROM X AS y", project(sub(sub(x, "x"), "y"), {star()}));
+            expect_plan("WITH x AS (SELECT a FROM t) TABLE x", sub(x, "x"));
+            // referenced twice: two copies (resolved apart, so a self-join works)
+            expect_plan("WITH x AS (SELECT a FROM t) SELECT * FROM x, x AS z",
+                        project(StrCat("join { left { ", sub(x, "x"), " } right { ", sub(sub(x, "x"), "z"),
+                                       " } join_type: JOIN_TYPE_INNER }"), {star()}));
+        }
+
+        TEST(SqlCte, Scopes) {
+            // a definition sees the ones before it
+            expect_plan("WITH x AS (SELECT a FROM t), y AS (SELECT a FROM x) SELECT * FROM y",
+                        project(sub(project(sub(project(T("t"), {A("a")}), "x"), {A("a")}), "y"), {star()}));
+            // an inner WITH shadows an outer one, and its names end with its query
+            const auto one = project("range { end: 1 step: 1 }", {alias(I(1), "a")});
+            const auto two = project("range { end: 1 step: 1 }", {alias(I(2), "a")});
+            expect_plan("WITH x AS (SELECT 1 AS a) SELECT * FROM (WITH x AS (SELECT 2 AS a) SELECT * FROM x) s, x",
+                        project(StrCat("join { left { ", sub(project(sub(two, "x"), {star()}), "s"), " } right { ",
+                                       sub(one, "x"), " } join_type: JOIN_TYPE_INNER }"), {star()}));
+            expect_plan("SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT * FROM x) s, x",
+                        project(StrCat("join { left { ", sub(project(sub(one, "x"), {star()}), "s"), " } right { ",
+                                       T("x"), " } join_type: JOIN_TYPE_INNER }"), {star()}));
+            // not visible in its own definition: a table of that name
+            expect_plan("WITH t AS (SELECT a FROM t) SELECT a FROM t", project(sub(project(T("t"), {A("a")}), "t"), {A("a")}));
+            // a qualified name is no CTE
+            expect_plan("WITH x AS (SELECT a FROM t) SELECT * FROM db.x", project(T("db.x"), {star()}));
+        }
+
+        TEST(SqlCte, Errors) {
+            expect_error("WITH x AS (SELECT 1), X AS (SELECT 2) SELECT * FROM x", absl::StatusCode::kInvalidArgument,
+                         "[DUPLICATED_CTE_NAMES]");
+            expect_error("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", absl::StatusCode::kUnimplemented, "WITH RECURSIVE");
+            expect_error("WITH x(a) AS (SELECT 1) SELECT * FROM x", absl::StatusCode::kUnimplemented, "column aliases");
+        }
+
         // ---- aggregation ----
 
         TEST(SqlAggregate, GroupBy) {
@@ -353,7 +396,6 @@ namespace plume_spark::sql {
 
         TEST(SqlPlan, Unsupported) {
             const auto code = absl::StatusCode::kUnimplemented;
-            expect_error("WITH x AS (SELECT 1) SELECT * FROM x", code, "WITH");
             expect_error("SELECT (SELECT 1)", code, "scalar subqueries");
             expect_error("SELECT * FROM VALUES (1), (2)", code, "VALUES");
             expect_error("CREATE TABLE x (a INT)", code, "CREATE");

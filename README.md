@@ -36,10 +36,13 @@ orders
 
 Currently only a subset of the Spark Connect DataFrame API is supported. `spark.sql()` takes Spark SQL, parsed with
 Spark's own grammar and resolved like a DataFrame plan, so it supports the same subset of expressions and
-operators: queries with SELECT, FROM (files as ``parquet.`path` `` or ``csv.`path` ``, joins, `range(n)`), WHERE,
-GROUP BY (expressions, positions, select aliases, ALL), aggregate functions, HAVING, DISTINCT, ORDER BY, LIMIT and
-OFFSET. Set operations, subqueries and CTEs are not supported yet; set `plume.sql.dialect` to `duckdb` to run such
-queries in DuckDB's dialect, compiled by Plume directly.
+operators: queries with WITH (CTEs), SELECT, FROM (temporary views, files as ``parquet.`path` `` or
+``csv.`path` ``, joins, `range(n)`), WHERE, GROUP BY (expressions, positions, select aliases, ALL), aggregate
+functions, HAVING, DISTINCT, ORDER BY, LIMIT and OFFSET. Temporary views are made with
+`DataFrame.createOrReplaceTempView` and can also be read with `spark.table()`. The parser follows
+`spark.sql.ansi.enabled`, `spark.sql.ansi.enforceReservedKeywords` and `spark.sql.ansi.doubleQuotedIdentifiers`.
+Set operations, subqueries and SQL statements other than queries are not supported yet; set `plume.sql.dialect`
+to `duckdb` to run such queries in DuckDB's dialect, compiled by Plume directly.
 
 ## Configuration
 

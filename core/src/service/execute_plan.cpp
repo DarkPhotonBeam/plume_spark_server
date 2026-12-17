@@ -133,6 +133,31 @@ namespace plume_spark {
 
         if (req->plan().has_command()) {
             const auto &cmd = req->plan().command();
+            if (cmd.has_create_dataframe_view()) {
+                // DataFrame.createOrReplaceTempView / createTempView
+                const auto &view = cmd.create_dataframe_view();
+                if (view.is_global()) {
+                    return {grpc::StatusCode::UNIMPLEMENTED, "global temporary views are not supported"};
+                }
+                auto name = temp_view_name(view.name());
+                if (!name.ok()) return util::to_grpc(name.status());
+                // like Spark, the view is resolved now: an invalid one fails here, not where it is used
+                auto compile_config = make_compile_config(sess);
+                if (!compile_config.ok()) return util::to_grpc(compile_config.status());
+                if (auto c = compile(view.input(), /*physical=*/false, *compile_config); !c.ok()) {
+                    return util::to_grpc(c.status());
+                }
+                if (!sess.create_temp_view(*name, view.input(), view.replace())) {
+                    return util::to_grpc(absl::AlreadyExistsError(absl::StrCat(
+                        "[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view `", view.name(),
+                        "` because it already exists. Choose a different name, drop or replace the existing view, or "
+                        "add the IF NOT EXISTS clause to tolerate pre-existing views. SQLSTATE: 42P07")));
+                }
+                auto done = make_response();
+                done.mutable_result_complete();
+                writer->Write(done);
+                return grpc::Status::OK;
+            }
             if (!cmd.has_sql_command())
                 return {grpc::StatusCode::UNIMPLEMENTED, "unsupported command"};
             // spark.sql(): like Spark for a query, run nothing and hand back the relation to build the DataFrame on;

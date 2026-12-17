@@ -5,6 +5,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
@@ -73,10 +74,40 @@ namespace plume_spark {
             return absl::OkStatus();
         }
 
+        template <auto Field> absl::Status apply_sql_parser(std::string_view key, std::string_view value,
+                                                             CompileConfig &cfg) {
+            return parse_into(key, value, cfg.sql_parser.*Field);
+        }
+
+        // The parser options that depend on ANSI mode, as Spark's SQLConf derives them: reserved keywords and
+        // double-quoted identifiers apply only with spark.sql.ansi.enabled (true by default since Spark 4.0).
+        absl::Status apply_ansi_parser_options(const Session &sess, CompileConfig &cfg) {
+            const auto flag = [&](std::string_view key, bool fallback) -> absl::StatusOr<bool> {
+                const auto value = sess.get_config(key);
+                if (!value) return fallback;
+                bool b = fallback;
+                if (auto st = parse_into(key, *value, b); !st.ok()) return st;
+                return b;
+            };
+            const auto ansi = flag("spark.sql.ansi.enabled", true);
+            if (!ansi.ok()) return ansi.status();
+            const auto reserved = flag("spark.sql.ansi.enforceReservedKeywords", false);
+            if (!reserved.ok()) return reserved.status();
+            const auto double_quoted = flag("spark.sql.ansi.doubleQuotedIdentifiers", false);
+            if (!double_quoted.ok()) return double_quoted.status();
+            cfg.sql_parser.sql_standard_keyword_behavior = *ansi && *reserved;
+            cfg.sql_parser.double_quoted_identifiers = *ansi && *double_quoted;
+            return absl::OkStatus();
+        }
+
         // converter key names match plume's benchmark runner config (third_party/plume/benchmarks/runner/src/config.cpp)
         constexpr ConfigOption kConfigOptions[] = {
             {"plume.fetcherThreads", apply_fetcher_threads},
             {"plume.sql.dialect", apply_sql_dialect},
+            {"spark.sql.legacy.setopsPrecedence.enabled",
+             apply_sql_parser<&sql::SqlParserOptions::legacy_setops_precedence>},
+            {"spark.sql.legacy.exponentLiteralAsDecimal.enabled",
+             apply_sql_parser<&sql::SqlParserOptions::legacy_exponent_literal_as_decimal>},
             {"plume.converter.preAggregate", apply_converter<&ConverterConfig::early_aggregation>},
             {"plume.converter.projectionPushdown", apply_converter<&ConverterConfig::projection_pushdown>},
             {"plume.converter.filterPushdown", apply_converter<&ConverterConfig::filter_pushdown>},
@@ -102,6 +133,33 @@ namespace plume_spark {
         };
     } // namespace
 
+    absl::StatusOr<std::string> temp_view_name(const std::string_view name) {
+        const auto invalid = [&] {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "[TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS] CREATE TEMPORARY VIEW or the corresponding Dataset APIs only "
+                "accept single-part view names, but got: ", name, ". SQLSTATE: 428EK"));
+        };
+        if (name.empty()) return invalid();
+        if (name.front() != '`') {
+            if (name.find_first_of(".`") != std::string_view::npos) return invalid();
+            return absl::AsciiStrToLower(name);
+        }
+        std::string part;   // `a``b` is a`b
+        size_t i = 1;
+        for (; i < name.size(); ++i) {
+            if (name[i] != '`') {
+                part += name[i];
+            } else if (i + 1 < name.size() && name[i + 1] == '`') {
+                part += '`';
+                ++i;
+            } else {
+                break;   // the closing backtick
+            }
+        }
+        if (i != name.size() - 1 || part.empty()) return invalid();   // unclosed, or more after it
+        return absl::AsciiStrToLower(part);
+    }
+
     absl::StatusOr<CompileConfig> make_compile_config(const Session &sess) {
         CompileConfig cfg{};
         for (const auto &opt : kConfigOptions) {
@@ -109,6 +167,8 @@ namespace plume_spark {
             if (!value) continue;
             if (auto st = opt.apply(opt.key, *value, cfg); !st.ok()) return st;
         }
+        if (auto st = apply_ansi_parser_options(sess, cfg); !st.ok()) return st;
+        cfg.temp_views = sess.temp_views();
         return cfg;
     }
 
@@ -134,7 +194,7 @@ namespace plume_spark {
     absl::StatusOr<Compiled> compile(const sc::Relation &root, const bool physical,
                                      const CompileConfig &cfg,
                                      const std::optional<uint64_t> limit) {
-        AstBuilder ast_builder(cfg.fetcher_threads, cfg.sql_parser);
+        AstBuilder ast_builder(cfg.fetcher_threads, cfg.sql_parser, cfg.temp_views);
         auto ast = ast_builder.build(root);
         if (!ast.ok()) {
             spdlog::error("building ast failed: {}", ast.status().ToString());
