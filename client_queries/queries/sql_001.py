@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-src = data('small.parquet')
+src = tpch("supplier")
 emit(
-	spark.sql(f"SELECT order_id FROM parquet.`{src}`")
+	spark.sql(f"SELECT s_suppkey FROM parquet.`{src}`")
 )

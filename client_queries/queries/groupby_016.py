@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # compare: ordered
 # distinct() (an aggregate with keys only)
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-df = spark.read.parquet(data("small.parquet"))
-emit(df.select("status", "is_priority").distinct().orderBy("status", "is_priority"))
+df = spark.read.parquet(tpch("orders"))
+emit(df.select("o_orderstatus", "o_orderpriority").distinct().orderBy("o_orderstatus", "o_orderpriority"))

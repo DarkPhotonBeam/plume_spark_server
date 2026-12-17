@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # compare: ordered
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-orders = data('small.parquet')
-customers = data('customers_small.parquet')
+orders = tpch("orders")
+customers = tpch("customer")
 emit(
 	spark.sql(f"""
-		WITH big AS (SELECT customer_id, amount FROM parquet.`{orders}` WHERE amount > 50),
-		     per_customer AS (SELECT customer_id, count(*) AS n, sum(amount) AS total FROM big GROUP BY customer_id)
-		SELECT p.customer_id, p.n, p.total, c.name
-		FROM per_customer p JOIN parquet.`{customers}` c ON p.customer_id = c.customer_id
-		ORDER BY p.total DESC, p.customer_id
+		WITH big AS (SELECT o_custkey, o_totalprice FROM parquet.`{orders}` WHERE o_totalprice > 200000),
+		     per_customer AS (SELECT o_custkey, count(*) AS n, sum(o_totalprice) AS total FROM big GROUP BY o_custkey)
+		SELECT p.o_custkey, p.n, p.total, c.c_name
+		FROM per_customer p JOIN parquet.`{customers}` c ON p.o_custkey = c.c_custkey
+		ORDER BY p.total DESC, p.o_custkey
 		LIMIT 10
 	""")
 )

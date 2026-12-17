@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # compare: ordered
 # limit 0 (0 rows)
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-df = spark.read.parquet(data("small.parquet"))
-emit(df.orderBy("order_id").limit(0))
+df = spark.read.parquet(tpch("supplier"))
+emit(df.orderBy("s_suppkey").limit(0))

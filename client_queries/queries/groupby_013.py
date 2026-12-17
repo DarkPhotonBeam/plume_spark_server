@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # compare: ordered
 # a project over an aggregate, reordering
-from common import session, emit, data
+from common import session, emit, tpch
 from pyspark.sql import functions as F
+
 spark = session()
-df = spark.read.parquet(data("small.parquet"))
-emit(df.groupBy("status").agg(F.max("amount").alias("mx"), F.count("*").alias("n")).select("n", "status", "mx").orderBy("status"))
+df = spark.read.parquet(tpch("customer"))
+emit(df.groupBy("c_mktsegment").agg(F.max("c_acctbal").alias("mx"), F.count("*").alias("n")).select("n", "c_mktsegment", "mx").orderBy("c_mktsegment"))

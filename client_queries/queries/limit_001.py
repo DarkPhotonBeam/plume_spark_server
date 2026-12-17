@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # compare: ordered
 # a limit over a total order (without one, which rows a limit keeps is undefined)
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-emit(spark.read.parquet(data("small.parquet")).orderBy("order_id").limit(10))
+df = spark.read.parquet(tpch("supplier"))
+emit(df.orderBy("s_suppkey").limit(10))

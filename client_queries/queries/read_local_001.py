@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # local parquet joined with remote parquet
-from common import session, emit, data, local_data
+from common import session, emit, tpch
 
 spark = session()
-orders = spark.read.parquet(local_data("small.parquet"))
-customers = spark.read.parquet(data("customers_small.parquet"))
-emit(
-orders.join(customers, on="customer_id").select("customer_id", "order_id", "amount", "status", "name", "country", "order_ts")
-)
+s = spark.read.parquet(tpch("supplier", local=True))
+n = spark.read.parquet(tpch("nation"))
+emit(s.join(n, s.s_nationkey == n.n_nationkey).select("s_suppkey", "s_name", "s_acctbal", "n_name"))

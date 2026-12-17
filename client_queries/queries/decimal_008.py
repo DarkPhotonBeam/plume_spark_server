@@ -3,7 +3,7 @@
 # TPC-H Q1 shape over a lineitem sample: decimal arithmetic inside grouped aggregates
 from decimal import Decimal as D
 from datetime import date
-from common import session, emit, data, fixture
+from common import session, emit, fixture
 from pyspark.sql import functions as F
 
 spark = session()
