@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # createDataFrame (a LocalRelation) filtered, then joined with a parquet read
-from common import session, emit, data
+from common import session, emit, tpch
 from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
@@ -12,8 +12,8 @@ schema = StructType([
 	StructField("rank", IntegerType()),
 ])
 names = spark.createDataFrame(
-	[("NEW", "new order", 1), ("SHIPPED", "on its way", 2), ("CANCELLED", None, 3), ("UNKNOWN", "no match", 4)],
+	[("O", "open", 1), ("F", "fulfilled", 2), ("P", None, 3), ("X", "no match", 4)],
 	schema,
 )
-orders = spark.read.parquet(data("small.parquet"))
+orders = spark.read.parquet(tpch("orders")).select(F.col("o_orderstatus").alias("status"), "o_orderkey")
 emit(orders.join(names.filter(F.col("rank") < 4), on="status").groupBy("status", "label", "rank").count())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit, fixture
 
 spark = session()
-emit(spark.read.parquet(data("small.parquet")))
+emit(spark.read.parquet(fixture("orders.parquet", remote=True)))

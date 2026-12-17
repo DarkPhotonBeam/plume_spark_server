@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # cross join
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-o = spark.read.parquet(data("small.parquet"))
-c = spark.read.parquet(data("customers_small.parquet"))
-emit(c.filter(c.customer_id < 6).select("customer_id", "name").crossJoin(c.filter(c.customer_id < 4).select(F.col("customer_id").alias("cid2"), F.col("country").alias("country2"))))
+n = spark.read.parquet(tpch("nation"))
+r = spark.read.parquet(tpch("region"))
+emit(n.filter(n.n_nationkey < 6).select("n_nationkey", "n_name").crossJoin(r.filter(r.r_regionkey < 4).select("r_regionkey", "r_name")))

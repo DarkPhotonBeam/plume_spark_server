@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-src = data('small.parquet')
+src = tpch("customer")
 emit(
-	spark.sql(f"SELECT count(*), count(DISTINCT status), sum(amount) FROM parquet.`{src}`")
+	spark.sql(f"SELECT count(*), count(DISTINCT c_mktsegment), sum(c_acctbal) FROM parquet.`{src}`")
 )

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit, tpch
 
 spark = session()
-orders = data('small.parquet')
-customers = data('customers_small.parquet')
+orders = tpch("orders")
+customers = tpch("customer")
 emit(
 	spark.sql(f"""
-		SELECT o.order_id, c.name, c.country, o.amount
+		SELECT o.o_orderkey, c.c_name, c.c_mktsegment, o.o_totalprice
 		FROM parquet.`{orders}` AS o
-		JOIN parquet.`{customers}` c ON o.customer_id = c.customer_id
-		WHERE o.amount > 100
+		JOIN parquet.`{customers}` c ON o.o_custkey = c.c_custkey
+		WHERE o.o_totalprice > 400000
 	""")
 )

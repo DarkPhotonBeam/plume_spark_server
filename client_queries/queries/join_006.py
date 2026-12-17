@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # left semi join
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-o = spark.read.parquet(data("small.parquet"))
-c = spark.read.parquet(data("customers_small.parquet"))
-emit(c.join(o.filter(o.amount > 480), c.customer_id == o.customer_id, "left_semi"))
+o = spark.read.parquet(tpch("orders"))
+c = spark.read.parquet(tpch("customer"))
+emit(c.join(o.filter(o.o_totalprice > 450000), c.c_custkey == o.o_custkey, "left_semi"))

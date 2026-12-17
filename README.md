@@ -74,6 +74,28 @@ Booleans are `true`/`false` (any case). An invalid value makes queries fail with
 
 
 
+## Test queries
+
+`client_queries/queries` contains PySpark scripts that run on both Spark and this server, to compare the results. They
+read TPC-H data (scale factor 1) through the data-client of [plume-experiments](https://github.com/eth-easl/plume-experiments):
+
+```bash
+# in plume-experiments
+experiments/setup/bash/fetch_s3_data.sh           # downloads TPC-H sf1 and sf10 to ~/data
+cd tools/data-client/data-client
+go run main.go --config=config_default.json --storagePath=$HOME/data   # http://127.0.0.1:7777
+
+# in this repo, with a Spark Connect server on port 15002, this server on 15003 and Dandelion on 9090
+cd client_queries
+./run.sh limit_001 plume     # one query on one backend (plume or spark)
+./runner.sh queries/*.py     # compare both backends
+```
+
+Spark reads the same files from `~/data/tpch1`. Files in `client_queries/data` cover what TPC-H lacks (nulls, booleans,
+doubles, timestamps, CSV); the scripts upload them to the data-client, which stores them in `~/data/plume_spark_fixtures`.
+`PLUME_TPCH_DIR`, `PLUME_TPCH_URL` and `PLUME_FIXTURE_URL` override these locations, `SPARK_SERVER_HOST` and
+`PLUME_SERVER_HOST` the servers.
+
 ## Building
 
 Requires vcpkg, CMake and a Java runtime (11 or newer). Java runs ANTLR at build time to generate the Spark SQL

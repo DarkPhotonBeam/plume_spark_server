@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from common import session, emit, data
+from common import session, emit
 
 spark = session()
 emit(

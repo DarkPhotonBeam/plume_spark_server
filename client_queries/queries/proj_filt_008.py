@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # project over project, reordering
-from common import session, emit, data
-from pyspark.sql import functions as F
+from common import session, emit, tpch
+
 spark = session()
-df = spark.read.parquet(data("small.parquet"))
-emit(df.select("order_id", "amount", "status").select("amount", "order_id"))
+df = spark.read.parquet(tpch("supplier"))
+emit(df.select("s_suppkey", "s_acctbal", "s_name").select("s_acctbal", "s_suppkey"))

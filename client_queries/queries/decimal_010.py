@@ -2,7 +2,7 @@
 # TPC-H Q6 shape with double literals (decimal compared as double)
 from decimal import Decimal as D
 from datetime import date
-from common import session, emit, data, fixture
+from common import session, emit, fixture
 from pyspark.sql import functions as F
 
 spark = session()
